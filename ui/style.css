@@ -291,6 +291,13 @@ button.small { padding: 8px 14px; font-size: 13px; border-radius: 9px; }
 }
 .mini-badge.mid { background: rgba(251,191,36,0.12); color: var(--amber); border-color: rgba(251,191,36,0.3); }
 .mini-badge.low { background: rgba(148,163,184,0.12); color: #94A3B8; border-color: rgba(148,163,184,0.3); }
+/* Automation OS status chip on a render card (Step 3). */
+.mini-badge.b-bad { background: rgba(248,113,113,0.12); color: var(--danger); border-color: rgba(248,113,113,0.4); }
+.mini-badge.b-warn { background: rgba(251,191,36,0.12); color: var(--amber); border-color: rgba(251,191,36,0.4); }
+.mini-badge.b-info { background: var(--accent-dim); color: var(--accent); border-color: rgba(var(--accent-rgb),0.3); }
+.mini-badge.b-ok { background: var(--accent-dim); color: var(--accent); border-color: rgba(var(--accent-rgb),0.45); }
+.studio-chip { margin-top: 8px; font-size: 13px; }
+.studio-chip:empty { display: none; }
 
 /* ---------- modals ---------- */
 .modal {

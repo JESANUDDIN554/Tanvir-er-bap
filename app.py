@@ -6977,6 +6977,18 @@ def _post_origin_ok(environ):
 
 
 def make_wsgi_app(api):
+    # Apply the saved storage location (Settings -> Storage) before
+    # anything resolves model or work paths. main() does this too;
+    # doing it here as well keeps the invariant for every server
+    # boot path (audit 2026-11-25: a WSGI-only boot without it
+    # silently fell back to the app-folder work root and the
+    # Library lost every project stored in the custom location).
+    try:
+        _saved_dd = (load_settings().get("data_dir") or "").strip()
+        if _saved_dd:
+            local_ai.set_data_dir(_saved_dd)
+    except Exception:  # noqa: BLE001 - a bad setting must not brick
+        pass              # the boot; defaults apply instead
     _ensure_pub()  # bind publishing settings + start its worker
     _ensure_ai_endpoint()  # bind the Built-in AI channel (no worker)
     ui_dir = os.path.abspath(os.path.join(BASE_DIR, "ui"))
