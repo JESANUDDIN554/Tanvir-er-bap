@@ -396,7 +396,7 @@ function renderLiveRail(st) {
     div.innerHTML = `${thumb ? `<img src="${thumb}" alt="">` : ""}
       <div class="rc-text">
         <div class="rc-title">${escapeHtml(r.title || "Clip")}</div>
-        <div class="rc-meta">${dur ? dur + " · " : ""}virality ${r.virality ?? "—"}${r.aspect ? " · " + escapeHtml(r.aspect) : ""}${r.reframe ? " · " + escapeHtml(r.reframe) : ""}${r.audio_polish ? " · 🔊 −14 LUFS" : ""}${r.encoder ? " · ⚙ " + escapeHtml(r.encoder) : ""}${r.broll ? ` · 🎞 B-roll: ${escapeHtml(r.broll.keyword || "stock")}` : ""}</div>
+        <div class="rc-meta">${dur ? dur + " · " : ""}virality ${r.virality ?? "—"}${r.aspect ? " · " + escapeHtml(r.aspect) : ""}${r.reframe ? " · " + escapeHtml(r.reframe) : ""}${r.incident_type ? " · 🚔 " + escapeHtml(r.incident_type) : ""}${r.full_arc ? " · 🎬 Full Arc" : ""}${r.end_card ? " · 🏁 End card" : ""}${r.audio_polish ? " · 🔊 −14 LUFS" : ""}${r.encoder ? " · ⚙ " + escapeHtml(r.encoder) : ""}${r.broll ? ` · 🎞 B-roll: ${escapeHtml(r.broll.keyword || "stock")}` : ""}</div>
         <div class="rc-translate">
           <select class="rc-lang" aria-label="Caption language">${translateLangs.map(([c, l]) => `<option value="${c}">${l}</option>`).join("")}</select>
           <button class="ghost-btn small rc-tr" type="button" ${trBusy ? "disabled" : ""}>${trBusy ? "Translating…" : "🌐 Translate"}</button>
@@ -759,6 +759,8 @@ function initControls() {
   category = settings.category || "general";
   if ($("categorySel")) $("categorySel").value = category;
   $("safeZoneCheck").checked = !!settings.safe_zone;
+  $("reelsLayoutCheck").checked = settings.reels_layout !== false;
+  if ($("endCardText")) $("endCardText").value = settings.end_card_text || "";
   $("speakerColor1").value = settings.speaker_color_1 || "#ffd166";
   $("speakerColor2").value = settings.speaker_color_2 || "#6cc7ff";
   $("ctaTextInput").value = settings.cta_text || "Follow for more 🔔";
@@ -956,6 +958,7 @@ const CLIP_LEN_MIGRATION = {
   "2min": "90-120", "3min": "120-180", "5min": "180-300",
   "10min": "300-600", "15min": "600-900",
   "30-60s": "30-60", "1-2min": "60-120",
+  "full-arc": "300-420",
 };
 function migrateClipLen(v) {
   const s = String(v || "").trim();
@@ -1312,6 +1315,19 @@ function platformTag(m) {
   if (!p || !p.name) return "";
   return `<span class="platform-tag" title="${escapeHtml(p.why || "")}">📱 ${escapeHtml(p.name)}</span>`;
 }
+/* Huge Update: detected incident type (from the moment's own
+   transcript words) with its type score, plus the Full Arc badge
+   on long-form moments. "Other" stays unbadged - no evidence, no
+   label. */
+function incidentTag(m) {
+  const t = m && m.incident_type;
+  let out = "";
+  if (t && t.key && t.key !== "other")
+    out += `<span class="incident-tag" title="Detected type — transcript signals: ${escapeHtml((t.signals || []).join(", ") || "keyword evidence")} · type score ${t.score ?? "—"}">🚔 ${escapeHtml(t.label)} · ${t.score ?? "—"}</span>`;
+  if (m && m.full_arc)
+    out += `<span class="incident-tag arc" title="Full Arc — one continuous 5–7 minute moment (build-up → escalation → arrest)">🎬 Full Arc</span>`;
+  return out;
+}
 
 $("sortBtn").addEventListener("click", () => {
   sortDesc = !sortDesc;
@@ -1349,7 +1365,7 @@ function renderMoments(moments) {
       <input type="checkbox" data-i="${i}" checked aria-label="Select clip">
       <div class="moment-thumb"><img src="/files/${jobId}/thumb.jpg" alt="" loading="lazy" onerror="this.remove()"><span class="moment-dur">${Math.round(m.end - m.start)}s</span></div>
       <div class="moment-body">
-        <div class="moment-title">${escapeHtml(m.title)}${tags} ${platformTag(m)}</div>
+        <div class="moment-title">${escapeHtml(m.title)}${tags} ${platformTag(m)}${incidentTag(m)}</div>
         <div class="moment-meta">${fmtTime(m.start)} → ${fmtTime(m.end)} · ${Math.round(m.end - m.start)}s</div>
         <div class="moment-hook">${escapeHtml(m.hook)}</div>
         <div class="vbreak">
@@ -1586,6 +1602,15 @@ async function togglePostingPackage(i, btn) {
   const p = res.package;
   const modeLabel = p.mode === "ai" ? "🤖 AI-written" : "⚙️ Auto (on this PC)";
   const modeCls = p.mode === "ai" ? "" : "extractive";
+  const cap = p.caption || {};
+  const capHtml = cap.caption ? `
+    <div class="pkg-sec">Post caption <span class="hint">— hook + context + question + hashtags, ready to paste</span></div>
+    <div class="pkg-desc" style="white-space:pre-line">${escapeHtml(cap.caption)}</div>
+    <button class="copy-btn" data-copy="${escapeHtml(cap.caption)}" style="margin-bottom:4px">Copy caption</button>
+    ${cap.end_card_text ? `
+    <div class="pkg-sec">End-card suggestion <span class="hint">— outcome line for the render option</span></div>
+    <div class="pkg-desc">${escapeHtml(cap.end_card_text)}</div>
+    <button class="copy-btn endcard-btn" data-card="${escapeHtml(cap.end_card_text)}">Use as end card</button>` : ""}` : "";
   panel.innerHTML = `
     <div class="pkg-head"><span class="pkg-title">Posting package</span>
       <span class="pkg-mode ${modeCls}">${modeLabel}</span></div>
@@ -1598,9 +1623,21 @@ async function togglePostingPackage(i, btn) {
     <button class="copy-btn" data-copy="${escapeHtml(p.description || "")}" style="margin-bottom:4px">Copy description</button>
     <div class="pkg-sec">Hashtags</div>
     <div class="pkg-tags">${(p.hashtags || []).map((h) => `<span class="pkg-tag">${escapeHtml(h)}</span>`).join("")}
-      <button class="copy-btn" data-copy="${escapeHtml((p.hashtags || []).join(" "))}">Copy all</button></div>`;
+      <button class="copy-btn" data-copy="${escapeHtml((p.hashtags || []).join(" "))}">Copy all</button></div>
+    ${capHtml}`;
   panel.querySelectorAll(".copy-btn").forEach((b) =>
     b.addEventListener("click", (e) => { e.stopPropagation(); copyText(b.dataset.copy, "Copied"); }));
+  panel.querySelectorAll(".endcard-btn").forEach((b) =>
+    b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const t = b.dataset.card || "";
+      if ($("endCardText")) {
+        $("endCardText").value = t;
+        settings.end_card_text = t;
+        try { await api.save_settings({ end_card_text: t }); } catch (err) { /* offline */ }
+      }
+      toast("End-card text set — burned into the last ~4s of the next render");
+    }));
 }
 
 /* caption editor + trim */
@@ -1663,6 +1700,8 @@ function collectRenderOptions() {
     cta_overlay: $("ctaOverlayCheck").checked,
     cta_text: $("ctaTextInput").value.trim(),
     safe_zone: $("safeZoneCheck").checked,
+    reels_layout: $("reelsLayoutCheck").checked,
+    end_card_text: $("endCardText") ? $("endCardText").value.trim() : "",
     punch_zoom: $("punchZoomCheck").checked,
     emphasis_zoom: $("zoomBeatsCheck").checked,
     emphasis_level: $("zoomLevelSel").value,
@@ -1783,6 +1822,14 @@ $("exportPresetDefaultBtn").addEventListener("click", async () => {
 $("ctaTextInput").addEventListener("change", async () => {
   settings.cta_text = $("ctaTextInput").value;
   try { await api.save_settings({ cta_text: settings.cta_text }); } catch (e) { /* offline */ }
+});
+$("reelsLayoutCheck").addEventListener("change", async () => {
+  settings.reels_layout = $("reelsLayoutCheck").checked;
+  try { await api.save_settings({ reels_layout: settings.reels_layout }); } catch (e) { /* offline */ }
+});
+if ($("endCardText")) $("endCardText").addEventListener("change", async () => {
+  settings.end_card_text = $("endCardText").value;
+  try { await api.save_settings({ end_card_text: settings.end_card_text }); } catch (e) { /* offline */ }
 });
 $("brandLogoInput").addEventListener("change", async () => {
   settings.logo_path = $("brandLogoInput").value.trim();

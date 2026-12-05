@@ -34,6 +34,7 @@ from pipeline import (  # noqa: E402
     render_clip, retime_words, write_srt, write_vtt, write_xml_timeline,
     merge_clips, probe_duration, probe_video, set_custom_styles,
     generate_posting_package, posting_package_valid,
+    build_caption_package,
     remove_captions, detect_caption_band,
     preview_caption_removal,
     generate_titles, generate_script, enhance_video,
@@ -492,6 +493,11 @@ DEFAULT_SETTINGS = {
     "cta_overlay": True,           # CTA overlay in the last 2s
     "cta_text": "Follow for more 🔔",
     "safe_zone": False,            # Reels-safe caption nudge + filename tag
+    "reels_layout": True,          # Huge Update: Safe zones (Reels) -
+                                   # hook upper-middle + captions at
+                                   # ~40-55% height on 9:16 renders
+    "end_card_text": "",           # Huge Update: outcome end-card text
+                                   # (last ~4s); "" = no card
     "punch_zoom": True,            # subtle zoom-punch + slow drift
     "emphasis_zoom": False,        # punch-in on the strongest beat(s)
     "emphasis_level": "gentle",    # gentle/medium/strong
@@ -609,6 +615,9 @@ CLIP_LEN_PRESETS = {
     "15s": (10, 20), "30s": (20, 40), "60s": (40, 80),
     "90s": (60, 120), "2min": (90, 150), "3min": (150, 210),
     "5min": (240, 360), "10min": (480, 720), "15min": (720, 1080),
+    # Huge Update: Full Arc - one continuous 5-7 minute moment
+    # (build-up -> escalation -> arrest), the long-form bodycam cut
+    "full-arc": (300, 420),
     # legacy keys from older settings
     "30-60s": (30, 60), "1-2min": (60, 120),
 }
@@ -2484,6 +2493,11 @@ class Api:
                 category=category, audio_profile=audio_profile)
             if not moments:
                 raise RuntimeError("no_moments")
+            if clip_min >= 300:
+                # Huge Update: Full Arc run - tag the long-form
+                # moments so the UI can badge them
+                for m in moments:
+                    m["full_arc"] = True
             # keep keyword-search ("matched") moments a concurrent
             # find_moments call may have added; replace the rest
             kept = [m for m in job.get("moments", []) if m.get("matched")]
@@ -2553,6 +2567,10 @@ class Api:
                 category=category, audio_profile=audio_profile)
             if not moments:
                 raise RuntimeError("no_moments")
+            if clip_min >= 300:
+                # Huge Update: Full Arc run (see offline runner)
+                for m in moments:
+                    m["full_arc"] = True
             # keep keyword-search ("matched") moments a concurrent
             # find_moments call may have added; replace the rest
             kept = [m for m in job.get("moments", []) if m.get("matched")]
@@ -3114,15 +3132,28 @@ class Api:
             # be instruction echo, not copy - re-validate before
             # serving; an invalid cache falls through and regenerates.
             if posting_package_valid(m["posting"], words):
+                pkg = m["posting"]
+                if "caption" not in pkg:
+                    # Huge Update: packages cached before the caption
+                    # package existed gain one in place (built on this
+                    # PC from the clip's own words - nothing invented).
+                    settings = load_settings()
+                    pkg["caption"] = build_caption_package(
+                        words, m, genre=settings.get("genre", ""),
+                        category=job.get("category", "general"),
+                        source_title=job.get("title", ""))
+                    _save_job(job_id)
                 return {"ok": True,
-                        "package": _with_broll_credits(m["posting"]),
+                        "package": _with_broll_credits(pkg),
                         "cached": True}
             m.pop("posting", None)
         if not words:
             return {"ok": False, "error": "No captions in this moment."}
         settings = load_settings()
         pkg = generate_posting_package(
-            words, m, genre=settings.get("genre", ""))
+            words, m, genre=settings.get("genre", ""),
+            category=job.get("category", "general"),
+            source_title=job.get("title", ""))
         m["posting"] = pkg
         _save_job(job_id)
         return {"ok": True, "package": _with_broll_credits(pkg),
@@ -5577,7 +5608,8 @@ class Api:
                     "cta_overlay", "cta_text", "safe_zone", "punch_zoom",
                     "emphasis_zoom", "emphasis_level", "broll",
                     "enhance_clarity", "logo_path", "quality_tier",
-                    "audio_polish", "denoise_audio"):
+                    "audio_polish", "denoise_audio",
+                    "reels_layout", "end_card_text"):
             opts.setdefault(key, settings.get(key))
         opts.setdefault("caption_style", "bold-pop")
         opts.setdefault("ratio", "9:16")
@@ -5599,6 +5631,12 @@ class Api:
         else:
             opts["cta_text"] = None
         opts["hook_overlay"] = bool(opts.get("hook_overlay", True))
+        # Huge Update: Safe zones (Reels) defaults ON for vertical
+        # renders (the pipeline only applies it to portrait frames);
+        # the outcome end-card is text-driven - empty text, no card.
+        opts["reels_layout"] = bool(opts.get("reels_layout", True))
+        _ec = str(opts.get("end_card_text") or "").strip()
+        opts["end_card_text"] = _ec or None
         logo = (opts.get("logo_path")
                 or settings.get("logo_path", "")).strip()
         opts["logo_path"] = logo or None
@@ -5635,6 +5673,7 @@ class Api:
                                     "remove_silences", "auto_censor",
                                     "emojis", "highlight", "speaker_colors",
                                     "hook_overlay", "cta_text", "safe_zone",
+                                    "reels_layout", "end_card_text",
                                     "punch_zoom", "enhance_clarity",
                                     "emphasis_zoom", "emphasis_level",
                                     "broll", "audio_polish",
@@ -5690,6 +5729,8 @@ class Api:
                                                True)),
                     cta_text=opts.get("cta_text"),
                     safe_zone=bool(opts.get("safe_zone")),
+                    reels_layout=bool(opts.get("reels_layout", True)),
+                    end_card_text=opts.get("end_card_text"),
                     punch_zoom=bool(opts.get("punch_zoom")),
                     emphasis_zoom=bool(opts.get("emphasis_zoom")),
                     emphasis_level=opts.get("emphasis_level",
@@ -5761,6 +5802,9 @@ class Api:
                 safe = "".join(c if c.isalnum() or c in " -_" else ""
                                for c in m["title"])[:40].strip() or "clip"
                 tag = "_reels-safe" if opts.get("safe_zone") else ""
+                if opts.get("reels_layout") \
+                        and _batch_ratio == "9:16":
+                    tag += "_sz"  # Huge Update: Safe zones (Reels)
                 # Named by MOMENT index + ASPECT (stable across
                 # batches): re-rendering the same moment for another
                 # platform must never overwrite the first file.
@@ -5796,6 +5840,16 @@ class Api:
                     _ratio, _sw, _sh, bool(opts.get("face_track", True)))
                 if m.get("platform"):
                     _rd["platform"] = m["platform"]["name"]
+                # Huge Update: detected incident type + end-card /
+                # Full Arc flags ride the render record so the clip
+                # cards can label what was actually produced.
+                _it = m.get("incident_type") or {}
+                if _it.get("key") and _it["key"] != "other":
+                    _rd["incident_type"] = _it["label"]
+                if opts.get("end_card_text"):
+                    _rd["end_card"] = True
+                if m.get("full_arc"):
+                    _rd["full_arc"] = True
                 if eff_params:
                     _rd["caption_params"] = eff_params
                     m["caption_params"] = eff_params
@@ -6344,7 +6398,10 @@ class Api:
                       style,
                       m.get("hook", ""), ass_path, res=(540, 960),
                       emojis=bool(emojis),
-                      highlight=bool(highlight))
+                      highlight=bool(highlight),
+                      reels_layout=bool(ui_opts.get(
+                          "reels_layout",
+                          settings.get("reels_layout", True))))
             # fontsdir included so the preview uses the same bundled
             # caption fonts as a real render (it silently fell back to
             # system fonts before, so previews could lie about fonts).

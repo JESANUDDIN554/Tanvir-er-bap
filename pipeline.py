@@ -1846,8 +1846,18 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             span_lo=span[0], span_hi=span[1]))
 
     # merge: best first, drop moments overlapping a picked one by
-    # >30% of the shorter clip (same rule as the offline detector)
-    moments.sort(key=lambda m: m["virality"], reverse=True)
+    # >30% of the shorter clip (same rule as the offline detector).
+    # Huge Update: for Bodycam projects the incident-type boost joins
+    # this ranking (stored virality stays the model's own number).
+    if category == "bodycam":
+        for m in moments:
+            ww = [w for w in words
+                  if w["end"] > m["start"] and w["start"] < m["end"]]
+            m["_tboost"] = classify_incident_type(ww)["boost"]
+        moments.sort(key=lambda m: m["virality"] + m.get("_tboost", 0),
+                     reverse=True)
+    else:
+        moments.sort(key=lambda m: m["virality"], reverse=True)
     picked = []
     for m in moments:
         s, e = m["start"], m["end"]
@@ -1861,6 +1871,8 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             picked.append(m)
         if len(picked) >= max_clips:
             break
+    for m in picked:
+        m.pop("_tboost", None)
     # Explanation chips measured from each moment's own transcript
     # window - they accompany the model's scores and reason (which
     # stay the model's), they never replace or invent them.
@@ -2457,7 +2469,151 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
     }
     moment["score_reasons"] = sub["reasons"]
     moment["platform"] = sub["platform"]
+    # Huge Update: incident-type tag from the same window's words
+    # (transcript evidence only - see classify_incident_type).
+    moment["incident_type"] = classify_incident_type(win_words)
     return moment
+
+
+# ---------------------------------------------------------------------------
+# Huge Update: incident-type classification (bodycam virality research)
+# ---------------------------------------------------------------------------
+# Each detected moment is tagged with the incident type its OWN
+# transcript evidences - Pursuit / Escalated DUI / Refusal-Resistance /
+# Karen Freakout / Teen Reality-Check / Other - plus a typeScore
+# (0-99, strength of the type evidence) and a selection boost applied
+# in the detectors' ranking when the project category is Bodycam.
+# Priority (boost) order comes from the 2026-12 virality research:
+# pursuits WITH a consequence (crash / arrest / custody in the words)
+# travel furthest, then escalated DUI, refusal/resistance arguments,
+# Karen freakouts with an arrest, teen reality-checks. Shootings and
+# fatal content are deliberately NOT a boosted type: they spike views
+# but are the worst-monetising, highest-risk content in the niche.
+# Everything here is deterministic keyword/phrase evidence from the
+# window's words - no model, no invented facts; the label is always
+# presented as "detected type".
+
+INCIDENT_TYPES = {
+    "pursuit": {"label": "Pursuit", "boost": 18},
+    "escalated_dui": {"label": "Escalated DUI", "boost": 14},
+    "refusal": {"label": "Refusal / Resistance", "boost": 12},
+    "karen": {"label": "Karen Freakout", "boost": 10},
+    "teen": {"label": "Teen Reality-Check", "boost": 8},
+    "other": {"label": "Other", "boost": 0},
+}
+# tie-break order when two types score the same
+_INCIDENT_PRIORITY = ["pursuit", "escalated_dui", "refusal", "karen",
+                      "teen", "other"]
+
+_INCIDENT_SIGNALS = {
+    "pursuit": {
+        "words": {"fleeing", "fled", "chase", "chasing", "chased",
+                  "pursuit", "pursuing", "rammed", "ramming", "spike",
+                  "speeds", "mph"},
+        "phrases": ("pit maneuver", "stop sticks", "spike strips",
+                    "high speed chase", "vehicle pursuit",
+                    "foot pursuit", "ran from the police",
+                    "took off running", "tried to outrun"),
+        # a pursuit only earns its full score when the words carry
+        # the consequence the research says makes it travel
+        "consequence": {"crash", "crashed", "crashing", "wreck",
+                        "wrecked", "rolled", "flipped", "arrested",
+                        "custody", "handcuffs", "handcuffed",
+                        "tackled", "surrendered"},
+    },
+    "escalated_dui": {
+        "words": {"dui", "dwi", "drunk", "intoxicated", "breathalyzer",
+                  "sobriety", "swerving", "alcohol", "beer", "vodka",
+                  "tequila", "whiskey", "bar", "drinking", "drank"},
+        "phrases": ("field sobriety", "blow into this",
+                    "blood alcohol", "open container",
+                    "driving under the influence", "how much have "
+                    "you had to drink"),
+        "consequence": {"refused", "refusing", "resisted", "resisting",
+                        "screaming", "crashed", "arrested", "vomit",
+                        "vomited", "fell", "crying"},
+    },
+    "refusal": {
+        "words": {"sovereign", "detained", "consent", "refuse",
+                  "refusing", "refused", "supervisor", "lawsuit",
+                  "unlawful", "amendment"},
+        "phrases": ("i don't answer questions",
+                    "i do not answer questions",
+                    "am i being detained", "am i free to go",
+                    "i do not consent", "do not consent",
+                    "fifth amendment", "plead the fifth",
+                    "sovereign citizen", "i'm traveling",
+                    "i am traveling", "not driving",
+                    "constitutional right", "i refuse",
+                    "won't answer questions", "your badge number"),
+        "consequence": {"arrested", "window", "smashed", "dragged",
+                        "pulled", "tased", "taser", "handcuffs",
+                        "custody"},
+    },
+    "karen": {
+        "words": {"karen", "manager", "supervisor", "sue", "lawsuit",
+                  "ridiculous", "unacceptable", "harassment",
+                  "embarrassing"},
+        "phrases": ("i pay your salary", "call your supervisor",
+                    "get your supervisor", "i'll sue you",
+                    "i will sue", "i want your name",
+                    "you can't do this", "you cannot do this",
+                    "i know my rights", "this is harassment",
+                    "call the manager", "speak to your supervisor"),
+        "consequence": {"arrested", "screaming", "screamed", "slapped",
+                        "pushed", "threw", "handcuffs", "custody",
+                        "charged"},
+    },
+    "teen": {
+        "words": {"teen", "teens", "teenager", "teenagers", "juvenile",
+                  "parents", "mom", "dad", "school", "grounded",
+                  "mom's", "dad's"},
+        "phrases": ("high school", "call my mom", "call my dad",
+                    "call my parents", "my mom is", "my dad is",
+                    "years old"),
+        "consequence": {"arrested", "crying", "cried", "apologized",
+                        "sorry", "handcuffs", "custody", "charged"},
+    },
+}
+
+
+def classify_incident_type(win_words):
+    """Classify one moment window by incident type, from its own
+    transcript words only.
+
+    Returns {"key", "label", "score", "boost", "signals"}: score is
+    the typeScore (0-99, strength of the winning type's evidence),
+    boost the selection-ranking bonus for that type, signals the
+    matched words/phrases that produced the tag (shown to the user
+    so the tag is auditable). A window with under two weighted hits
+    of evidence is "other". Deterministic; invents nothing."""
+    toks = [_clean_word(w["word"]) for w in win_words or []]
+    text = " ".join(toks)
+    best = None  # (weighted, key, signals)
+    for key in _INCIDENT_PRIORITY[:-1]:
+        spec = _INCIDENT_SIGNALS[key]
+        hits = [t for t in toks if t in spec["words"]]
+        weighted = float(len(hits))
+        sig = list(hits)
+        for ph in spec["phrases"]:
+            if ph in text:
+                weighted += 3.0
+                sig.append(ph)
+        cons = [t for t in toks if t in spec["consequence"]]
+        if cons:
+            weighted += min(6.0, float(len(cons)))
+            sig.extend(cons[:2])
+        if weighted >= 2.0 and (best is None or weighted > best[0]):
+            best = (weighted, key, sig)
+    if best is None:
+        return {"key": "other", "label": INCIDENT_TYPES["other"]["label"],
+                "score": 0, "boost": 0, "signals": []}
+    weighted, key, sig = best
+    info = INCIDENT_TYPES[key]
+    return {"key": key, "label": info["label"],
+            "score": int(max(2, min(99, round(weighted * 9)))),
+            "boost": info["boost"],
+            "signals": sorted(set(sig))[:5]}
 
 
 def _score_offline_window(win_words, prev_content, win_dur,
@@ -2613,11 +2769,17 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
                 _score_offline_window(win_words, prev_content, e - s,
                                       category=category)
             prev_content = _content_words(win_words)
+            # Huge Update: bodycam incident-type boost joins the
+            # SELECTION ranking only (stored virality is untouched):
+            # pursuit/DUI/refusal windows outrank equal-scoring calm
+            # windows when the project category is Bodycam.
+            tboost = (classify_incident_type(win_words)["boost"]
+                      if category == "bodycam" else 0)
             scored.append((virality, s, e, win_words, hook_s, flow_s,
-                           value_s, parts, sigs))
+                           value_s, parts, sigs, tboost))
 
     # non-max suppression: keep best-first, drop heavy overlaps
-    scored.sort(key=lambda x: x[0], reverse=True)
+    scored.sort(key=lambda x: x[0] + x[-1], reverse=True)
     picked = []
     for item in scored:
         _, s, e, *_rest = item
@@ -2634,7 +2796,7 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
 
     moments = []
     for (virality, s, e, win_words, hook_s, flow_s, value_s,
-            parts, sigs) in picked:
+            parts, sigs, _tboost) in picked:
         title, hook = _extract_title_hook(win_words)
         moments.append({
             "start": round(s, 2),
@@ -2801,15 +2963,28 @@ def posting_package_valid(pkg, words):
     return not _posting_desc_is_echo(pkg.get("description", ""), words)
 
 
-def generate_posting_package(words, moment, genre=""):
+def generate_posting_package(words, moment, genre="",
+                             category="general", source_title=""):
     """Per-clip posting package: 3 titles, FB description, hashtags.
 
     Written by the Built-in AI when its model is downloaded ("ai"
     mode). Otherwise -> extractive fallback on this PC ("extractive"
     mode). If the AI call fails, falls back to extractive and says so
     honestly. "mode" always reports which produced the copy.
+
+    Huge Update: every package also carries a "caption" - the
+    research-structured ready-to-post caption (hook + context +
+    question + 3-5 hashtags) from build_caption_package, built
+    deterministically on this PC in BOTH modes.
     """
     moment = moment or {}
+
+    def _with_caption(pkg):
+        pkg["caption"] = build_caption_package(
+            words, moment, genre=genre, category=category,
+            source_title=source_title)
+        return pkg
+
     try:
         import local_ai
         ready = bool(POSTING_PROMPT_TEMPLATE) \
@@ -2841,7 +3016,7 @@ def generate_posting_package(words, moment, genre=""):
                     "the model echoed its instructions instead of "
                     "writing copy")
             if titles and desc:
-                return {
+                return _with_caption({
                     "titles": (titles + ["Clip"] * 3)[:3],
                     "description": desc,
                     "hashtags": tags or GENRE_HASHTAGS.get(
@@ -2849,15 +3024,185 @@ def generate_posting_package(words, moment, genre=""):
                     "mode": "ai",
                     "note": "Written by the Built-in AI from the clip "
                             "transcript.",
-                }
+                })
             raise RuntimeError("the model returned no usable copy")
         except Exception as e:  # noqa: BLE001 - honest fallback
             fb = _extractive_posting_package(words, moment, genre)
             fb["note"] = ("Built-in AI request failed (%s) - fell back "
                           "to the on-PC extractive version."
                           % str(e)[:80])
-            return fb
-    return _extractive_posting_package(words, moment, genre)
+            return _with_caption(fb)
+    return _with_caption(_extractive_posting_package(words, moment,
+                                                     genre))
+
+
+# ---------------------------------------------------------------------------
+# Huge Update: ready-to-post CAPTION package (bodycam research rules)
+# ---------------------------------------------------------------------------
+# Structure proven by the 2026-12 research: hook line + ONE context
+# line + a genuine question + 3-5 hashtags (#bodycam first for police
+# content, then the detected incident type, then the place when the
+# source title/transcript names one). No links. Charges are only ever
+# phrased as allegations ("charged with ..."), extracted verbatim
+# from the transcript when present - never stated as guilt, never
+# invented. Everything is built on this PC from the clip's own words.
+
+_TYPE_HASHTAGS = {
+    "pursuit": "#PoliceChase",
+    "escalated_dui": "#DUIArrest",
+    "refusal": "#TrafficStop",
+    "karen": "#KarenGoneWild",
+    "teen": "#TeenArrest",
+    "other": "#PoliceBodycam",
+}
+
+_TYPE_CONTEXT = {
+    "pursuit": "A driver runs from police — and the chase decides "
+               "everything.",
+    "escalated_dui": "A DUI stop that keeps getting worse for the "
+                     "driver.",
+    "refusal": "He refuses every order — watch how this stop ends.",
+    "karen": "A full meltdown in front of officers — and it doesn't "
+             "end with a warning.",
+    "teen": "A reality check these teens did not see coming.",
+    "other": "Bodycam footage you have to see to believe.",
+}
+
+_TYPE_QUESTIONS = {
+    "pursuit": "Was it worth running? 👇",
+    "escalated_dui": "What would YOU have done? 👇",
+    "refusal": "Did the officer handle this right? 👇",
+    "karen": "Who was in the wrong here? 👇",
+    "teen": "Did they learn their lesson? 👇",
+    "other": "What would YOU have done in this situation? 👇",
+}
+
+_US_PLACES = [
+    "Alabama", "Alaska", "Arizona", "Arkansas", "California",
+    "Colorado", "Connecticut", "Delaware", "Florida", "Georgia",
+    "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas",
+    "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts",
+    "Michigan", "Minnesota", "Mississippi", "Missouri", "Montana",
+    "Nebraska", "Nevada", "New Hampshire", "New Jersey",
+    "New Mexico", "New York", "North Carolina", "North Dakota",
+    "Ohio", "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island",
+    "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah",
+    "Vermont", "Virginia", "Washington", "West Virginia",
+    "Wisconsin", "Wyoming", "Chicago", "Houston", "Phoenix",
+    "Las Vegas", "Los Angeles", "Dallas", "Atlanta", "Miami",
+    "Denver", "Seattle", "Detroit", "Memphis", "Nashville",
+    "Columbus", "Charlotte", "Indianapolis", "Jacksonville",
+    "Milwaukee", "Albuquerque", "Tucson", "Sacramento", "Kansas City",
+    "Cleveland", "Tampa", "Orlando", "St. Louis", "Pittsburgh",
+    "San Antonio", "Austin", "Fort Worth", "Baltimore", "Boston",
+]
+
+
+def _caption_place_tag(*texts):
+    """'#Florida'-style tag from the first US place named in the
+    given texts, or '' - places are only ever taken from the source
+    title / transcript, never guessed."""
+    blob = " ".join(t for t in texts if t)
+    for place in _US_PLACES:
+        if re.search(r"\b" + re.escape(place) + r"\b", blob,
+                     re.IGNORECASE):
+            return "#" + place.replace(" ", "").replace(".", "")
+    return ""
+
+
+def _caption_charges_line(words):
+    """A 'charged with ...' line extracted verbatim from the LAST
+    third of the transcript (outcomes land late), phrased as an
+    allegation, or '' when the words never state charges."""
+    if not words:
+        return ""
+    tail = words[len(words) * 2 // 3:]
+    text = " ".join(w["word"] for w in tail)
+    m = re.search(r"charged with ([A-Za-z][A-Za-z ,&/-]{3,60})",
+                  text, re.IGNORECASE)
+    if not m:
+        return ""
+    what = re.split(r"[.!?]", m.group(1))[0].strip(" ,")
+    if len(what) < 4:
+        return ""
+    return "Charged with " + what + " (alleged)"
+
+
+def build_caption_package(words, moment, genre="", category="general",
+                          source_title=""):
+    """Ready-to-post caption for one clip.
+
+    Returns {"hook_line", "context_line", "question", "hashtags",
+    "caption", "end_card_text", "incident_type", "mode"}. The
+    end_card_text suggestion is the transcript's own charges line
+    (allegation phrasing) when one exists, else the question in
+    caps - safe to burn onto the outcome end-card as-is."""
+    moment = moment or {}
+    itype = moment.get("incident_type") \
+        or classify_incident_type(words)
+    tkey = itype.get("key", "other")
+
+    text = " ".join(w["word"] for w in words or [])
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
+             if len(s.strip().split()) >= 3]
+
+    def _sent_score(s):
+        toks = [_clean_word(t) for t in s.split()]
+        energy = sum(1 for t in toks if t in OFFLINE_ENERGY_WORDS)
+        bang = 2 if s.endswith("!") else 1 if s.endswith("?") else 0
+        return energy * 3 + bang * 2 + min(len(toks), 20) * 0.1
+
+    hook_line = (moment.get("hook") or "").strip()
+    if not hook_line and sents:
+        hook_line = sorted(sents, key=_sent_score, reverse=True)[0]
+    if not hook_line:
+        hook_line = (moment.get("title") or "Must-watch moment").strip()
+    if len(hook_line) > 120:
+        hook_line = hook_line[:120].rsplit(" ", 1)[0] + "…"
+
+    context_line = _TYPE_CONTEXT.get(tkey, _TYPE_CONTEXT["other"])
+    title = (moment.get("title") or "").strip()
+    if title and title.lower() not in hook_line.lower():
+        context_line = title + " — " + context_line[0].lower() \
+            + context_line[1:]
+
+    question = _TYPE_QUESTIONS.get(tkey, _TYPE_QUESTIONS["other"])
+
+    is_police = category == "bodycam" or genre == "news" \
+        or tkey != "other"
+    tags = []
+    if is_police:
+        tags.append("#bodycam")
+    tags.append(_TYPE_HASHTAGS.get(tkey, _TYPE_HASHTAGS["other"]))
+    place = _caption_place_tag(source_title, text[:1500])
+    if place:
+        tags.append(place)
+    # fill toward the 3-tag floor (research structure: 3-5 tags):
+    # genre seeds from the corepack when unlocked, then the police
+    # pair for police content, then neutral discovery tags
+    fillers = list(GENRE_HASHTAGS.get(genre, []) or [])
+    if is_police:
+        fillers += ["#police", "#cops"]
+    if genre and genre not in ("news",):
+        gtag = "#" + re.sub(r"[^a-z0-9]", "", str(genre).lower())
+        if len(gtag) > 1:
+            fillers.insert(0, gtag)
+    fillers += ["#shorts", "#watch"]
+    for extra in fillers:
+        if len(tags) >= 5:
+            break
+        if extra and extra not in tags:
+            tags.append(extra)
+    hashtags = list(dict.fromkeys(tags))[:5]
+
+    caption = "\n".join([hook_line, context_line, question,
+                         " ".join(hashtags)])
+    charges = _caption_charges_line(words)
+    end_card = charges if charges else question.replace(" 👇", "").upper()
+    return {"hook_line": hook_line, "context_line": context_line,
+            "question": question, "hashtags": hashtags,
+            "caption": caption, "end_card_text": end_card,
+            "incident_type": itype, "mode": "auto"}
 
 
 # ---------------------------------------------------------------------------
@@ -4215,7 +4560,7 @@ def normalize_caption_params(params=None, style_name=None):
 def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
               res=(1080, 1920), emojis=False, highlight=False,
               speaker_colors=None, hook_overlay=True, cta_text=None,
-              safe_zone=False, caption_params=None):
+              safe_zone=False, caption_params=None, reels_layout=False):
     """Write an ASS subtitle file for one clip window.
 
     res: (width, height) of the rendered clip - fonts and positions scale.
@@ -4230,6 +4575,11 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
         (top safe zone).
     safe_zone: nudge captions/hook inside Reels UI safe areas (captions
         above the bottom caption zone, hook below the top bar).
+    reels_layout: Huge Update "Safe zones (Reels)" - on portrait
+        output the hook title moves to the UPPER-MIDDLE of the frame
+        (top 14% kept clear) and captions ride at ~40-55% of frame
+        height instead of the bottom. Supersedes the safe_zone
+        margins when both are set; ignored on landscape/square.
     """
     if not STYLES:
         raise RuntimeError(_LOCKED_MSG)
@@ -4255,9 +4605,18 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
     hook_font = max(28, int(84 * sx))
     cta_font = max(22, int(54 * sx))
     # safe-zone: captions clear the Reels bottom UI (~20% of height),
-    # hook clears the top bar
-    cap_margin_v = int((360 if safe_zone else 240) * sy)
-    hook_margin_v = int((230 if safe_zone else 150) * sy)
+    # hook clears the top bar. reels_layout (Huge Update) goes
+    # further on portrait frames: hook top at 17% of height (the
+    # upper-middle, below the 14% top-bar zone) and the caption
+    # block's bottom edge at 53% of height, so caption text occupies
+    # roughly the 40-55% band the research specifies.
+    reels = bool(reels_layout) and H > W
+    if reels:
+        cap_margin_v = int(H * 0.47)
+        hook_margin_v = int(H * 0.17)
+    else:
+        cap_margin_v = int((360 if safe_zone else 240) * sy)
+        hook_margin_v = int((230 if safe_zone else 150) * sy)
     win = [w for w in words if w["end"] > start_s and w["start"] < end_s]
     win.sort(key=lambda w: w["start"])
 
@@ -4461,7 +4820,12 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
                          + 56) * sx
                 cx = W / 2.0
                 x0, x1 = cx - est_w / 2, cx + est_w / 2
-                y0, y1 = int(1592 * sy), int(1700 * sy)
+                if reels:
+                    # caption box follows the mid-frame captions
+                    y1 = H - cap_margin_v - int(6 * sy)
+                    y0 = y1 - int(108 * sy)
+                else:
+                    y0, y1 = int(1592 * sy), int(1700 * sy)
                 box_events.append(
                     f"Dialogue: 0,{ts(line[0]['start'])},{ts(line[-1]['end'])},"
                     f"Box,,0,0,0,,{{\\an7\\pos(0,0)\\p1}}"
@@ -6433,6 +6797,90 @@ def make_cover(clip_path, cap_words, out_path, text, W=1080, H=1920):
             "sharpness": round(best["sharp"], 1), "stamped": stamped}
 
 
+def _apply_end_card(clip_path, text, dur_s=4.0, quality_tier="maximum"):
+    """Outcome end-card (Huge Update): the given text as a clean
+    title card over the LAST ~4 seconds of the clip - dark scrim
+    box, big Archivo Black caps, centred in the upper-middle of the
+    frame (same safe zone as the hook).
+
+    Timing-neutral post-pass in the _overlay_logo pattern: video
+    re-encoded once at the render's own quality tier, audio
+    copied. Raises RuntimeError on any failure so the caller
+    keeps the card-less clip. Needs a clip of at least ~6s so
+    the card never eats the whole video."""
+    text = " ".join(str(text or "").split()).upper()
+    if not text:
+        raise RuntimeError("end-card text is empty")
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", clip_path], capture_output=True, text=True)
+    try:
+        dur = float(r.stdout.strip())
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur < 6.0:
+        raise RuntimeError("clip too short for an end card")
+    cw, ch, _fps = probe_video(clip_path)
+    if not cw or not ch:
+        raise RuntimeError("could not probe the clip")
+    card = min(dur_s, dur - 2.0)
+    t0 = max(0.0, dur - card)
+    # wrap into balanced lines (~15 chars at the size below, the
+    # same estimate make_cover uses for its stamped titles)
+    words_t = text.split()
+    n_lines = max(1, min(3, -(-len(text) // 16)))
+    lines, cur = [], ""
+    per = -(-len(words_t) // n_lines)
+    for i, wd in enumerate(words_t):
+        if i and i % per == 0:
+            lines.append(cur)
+            cur = ""
+        cur = (cur + " " + wd).strip()
+    if cur:
+        lines.append(cur)
+    longest = max(len(l) for l in lines)
+    size = int(max(40, min(110, (cw * 0.92)
+                            / (0.78 * max(1, longest)))))
+    tf = clip_path + ".card.txt"
+    with open(tf, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    fonts_dir = FONTS_DIR or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "fonts")
+    font = os.path.join(fonts_dir, "ArchivoBlack-Regular.ttf")
+
+    def _esc(p):
+        return (p.replace("\\", "/").replace(":", "\\:")
+                .replace("'", "\\'"))
+
+    vf = (f"drawtext=fontfile='{_esc(font)}'"
+          f":textfile='{_esc(tf)}':fontsize={size}"
+          f":fontcolor=white:borderw={max(3, size // 11)}"
+          f":bordercolor=black:box=1:boxcolor=black@0.55"
+          f":boxborderw={max(18, size // 3)}"
+          f":x=(w-text_w)/2:y=h*0.34"
+          f":line_spacing={size // 5}"
+          f":enable='between(t,{t0:.2f},{dur:.2f})'")
+    tmp = clip_path + ".card.mp4"
+    cmd = (["ffmpeg", "-y", "-v", "error", "-i", clip_path,
+            "-vf", vf]
+           + _encode_args(quality_tier)
+           + ["-c:a", "copy", "-movflags", "+faststart", tmp])
+    try:
+        rr = _run_encode(cmd, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.PIPE, text=True)
+        if rr.returncode != 0 or not os.path.exists(tmp):
+            raise RuntimeError("end-card failed: "
+                               + (rr.stderr or "")[-400:])
+        os.replace(tmp, clip_path)
+    finally:
+        for junk in (tf, tmp):
+            try:
+                os.remove(junk)
+            except OSError:
+                pass
+    return clip_path
+
+
 def render_clip(video_path, moment, words, style_name, out_path,
                 progress_cb=None, face_track=False, reframe=None,
                 remove_fillers=False,
@@ -6444,7 +6892,8 @@ def render_clip(video_path, moment, words, style_name, out_path,
                 logo_path=None, quality_tier="maximum",
                 caption_params=None, emphasis_zoom=False,
                 emphasis_level="gentle", broll=False,
-                audio_polish=False, denoise_audio=False):
+                audio_polish=False, denoise_audio=False,
+                end_card_text=None, reels_layout=False):
     """Cut + reframe + burned captions + hook. Returns out_path.
 
     face_track=True -> per-frame face-following crop (OpenCV pipe).
@@ -6471,6 +6920,12 @@ def render_clip(video_path, moment, words, style_name, out_path,
         (social platform target); denoise_audio adds a gentle afftdn
         pass first. Post-pass on the rendered file, best-effort: a
         failed polish keeps the unpolished clip and says so.
+    end_card_text -> Huge Update: when non-empty, an outcome title
+        card is overlaid on the last ~4s (charges/outcome or a
+        question - user-editable per render). Best-effort post-pass.
+    reels_layout -> Huge Update "Safe zones (Reels)": forwarded to
+        build_ass (hook upper-middle, captions at ~40-55% height on
+        portrait output).
     For the 16:9 / 1:1 aspect exports the crop is centred on the
     sampled face position (smart crop - never a blurred pad); 9:16
     keeps its historical centre/tracked behaviour.
@@ -6588,7 +7043,8 @@ def render_clip(video_path, moment, words, style_name, out_path,
               ass_path, res=(W, H), emojis=emojis, highlight=highlight,
               speaker_colors=speaker_colors, hook_overlay=hook_overlay,
               cta_text=cta_text, safe_zone=safe_zone,
-              caption_params=caption_params)
+              caption_params=caption_params,
+              reels_layout=reels_layout)
     # Face-aware crop placement for the landscape/square exports
     # (sampled once per render; None -> centre crop as before).
     face_center = None
@@ -6730,6 +7186,18 @@ def render_clip(video_path, moment, words, style_name, out_path,
         except Exception as e:  # noqa: BLE001
             if progress_cb:
                 progress_cb(100, "Logo skipped: " + str(e)[:80])
+
+    if end_card_text and str(end_card_text).strip():
+        # Huge Update outcome end-card: best-effort like the logo
+        # pass - a failed card must never lose the finished clip
+        try:
+            _apply_end_card(out_path, str(end_card_text).strip(),
+                            quality_tier=quality_tier)
+            if progress_cb:
+                progress_cb(100, "Outcome end-card added (last ~4s)")
+        except Exception as e:  # noqa: BLE001
+            if progress_cb:
+                progress_cb(100, "End-card skipped: " + str(e)[:80])
 
     if auto_censor:
         ranges = find_censor_ranges(cap_words)

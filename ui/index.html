@@ -425,12 +425,13 @@
         <button type="button" data-value="90-120" class="seg">90s–2m</button>
         <button type="button" data-value="120-180" class="seg">2–3m</button>
         <button type="button" data-value="180-300" class="seg">3–5m</button>
+        <button type="button" data-value="300-420" class="seg">Full Arc · 5–7m</button>
         <button type="button" data-value="300-600" class="seg">5–10m</button>
         <button type="button" data-value="600-900" class="seg">10–15m</button>
       </div>
       <div class="row row-tight" style="margin-top:10px">
         <input id="customLenInput" type="text" placeholder="Custom range, e.g. 30-60 — or one number for exact" style="max-width:320px">
-        <span class="hint">Custom overrides the ranges above.</span>
+        <span class="hint">Custom overrides the ranges above. <b>Full Arc</b> = one continuous 5–7 min story (build-up → escalation → arrest) — the long-form cut the research backs for Bodycam.</span>
       </div>
     </div>
 
@@ -520,6 +521,7 @@
       <label class="switch-row" for="audioPolishCheck"><span class="switch-text">Audio polish <span class="hint">— loudness normalised to −14 LUFS, the Reels/Shorts standard</span></span><span class="switch"><input type="checkbox" id="audioPolishCheck"><span class="track"><span class="thumb"></span></span></span></label>
       <label class="switch-row" for="denoiseAudioCheck"><span class="switch-text">Denoise audio <span class="hint">— gentle hiss/rumble cleanup, applied with Audio polish</span></span><span class="switch"><input type="checkbox" id="denoiseAudioCheck"><span class="track"><span class="thumb"></span></span></span></label>
       <label class="switch-row" for="safeZoneCheck"><span class="switch-text">Reels-safe export <span class="hint">— captions nudged into safe zones, filename tagged</span></span><span class="switch"><input type="checkbox" id="safeZoneCheck"><span class="track"><span class="thumb"></span></span></span></label>
+      <label class="switch-row" for="reelsLayoutCheck"><span class="switch-text">Safe zones (Reels) <span class="hint">— 9:16 layout the research backs: hook title in the upper-middle, captions at mid-frame where the Reels UI can't cover them</span></span><span class="switch"><input type="checkbox" id="reelsLayoutCheck" checked><span class="track"><span class="thumb"></span></span></span></label>
     </div>
 
     <details class="more-options">
@@ -534,6 +536,10 @@
       <div class="field">
         <label class="field-label">CTA text <span class="hint">— shown in the last 2s when CTA overlay is on</span></label>
         <input id="ctaTextInput" type="text" value="Follow for more 🔔" style="max-width:280px" spellcheck="false">
+      </div>
+      <div class="field">
+        <label class="field-label">Outcome end-card <span class="hint">— title card over the last ~4s of every rendered clip (charges / outcome / question). Prefilled from a clip's posting package with “Use as end card”; leave empty for no card</span></label>
+        <input id="endCardText" type="text" placeholder="e.g. Charged with DUI (alleged) — or: WAS IT WORTH RUNNING?" style="max-width:420px" spellcheck="false">
       </div>
       <label class="switch-row" for="safeZoneGuideCheck"><span class="switch-text">Reels safe-zone guide <span class="hint">— show Reels UI margins in previews</span></span><span class="switch"><input type="checkbox" id="safeZoneGuideCheck"><span class="track"><span class="thumb"></span></span></span></label>
     </details>

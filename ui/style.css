@@ -1218,6 +1218,14 @@ button.danger-btn:disabled { background: var(--surface2); color: var(--muted2);
   color: var(--accent-ink, #0c0f14); background: var(--accent, #b8f135);
   border-radius: 999px; padding: 1px 8px; margin-left: 6px;
   vertical-align: middle; cursor: help; }
+/* ---- Huge Update: detected incident type + Full Arc badges ---- */
+.incident-tag { display: inline-block; font-size: 11px; font-weight: 700;
+  color: var(--accent); background: rgba(var(--accent-rgb),0.12);
+  border: 1px solid rgba(var(--accent-rgb),0.35);
+  border-radius: 999px; padding: 1px 8px; margin-left: 6px;
+  vertical-align: middle; cursor: help; }
+.incident-tag.arc { color: var(--text); background: var(--input);
+  border-color: var(--border); }
 .cand-row { flex-wrap: wrap; }
 .cand-meta { flex-basis: 100%; font-size: 11.5px; color: var(--muted);
   margin-top: 2px; }
