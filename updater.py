@@ -53,6 +53,8 @@ OVERRIDE_NAME = "integrity_update.json"
 BACKUP_DIRNAME = "update_backup"
 _backup_seq = itertools.count()
 _KEEP_BACKUPS = 3
+_MAX_ENTRY_BYTES = 50 * 1024 * 1024   # per-file cap inside a pack
+_MAX_META_BYTES = 1024 * 1024         # update.json / update.sig cap
 
 
 def _prune_backups(base_dir, keep_dir):
@@ -168,6 +170,15 @@ def apply_update_pack(zip_path, base_dir):
             if req not in names:
                 raise UpdateError(f"update pack is missing {req} - "
                                   "it is not a signed Itraji update")
+        # The manifest files are read BEFORE the signature check,
+        # so cap them first: an unsigned pack must not be able to
+        # blow up memory with a giant update.json. (Missing entries
+        # were already rejected by the loop above.)
+        for req in _RESERVED:
+            if zf.getinfo(req).file_size > _MAX_META_BYTES:
+                raise UpdateError(
+                    f"update pack {req} is over the 1 MB limit "
+                    "- rejected")
         try:
             doc = json.loads(zf.read("update.json").decode("utf-8"))
             sig = bytes.fromhex(
@@ -209,9 +220,16 @@ def apply_update_pack(zip_path, base_dir):
                 "update pack contents do not match its manifest "
                 f"(extra: {extra or 'none'}, missing: "
                 f"{missing or 'none'}) - rejected")
-        # 3. Per-file transport integrity (raw bytes).
+        # 3. Per-file transport integrity (raw bytes). The size cap
+        #    is checked on the declared entry size BEFORE zf.read(),
+        #    so a zip-bomb entry (tiny on disk, huge uncompressed)
+        #    is rejected instead of being decompressed into RAM.
         payload = {}
         for rel, ent in listed.items():
+            if zf.getinfo(rel).file_size > _MAX_ENTRY_BYTES:
+                raise UpdateError(
+                    f"update pack file '{rel}' is over the 50 MB "
+                    "per-file limit - rejected, nothing was changed")
             data = zf.read(rel)
             if len(data) != ent.get("size") or \
                     hashlib.sha256(data).hexdigest() != \

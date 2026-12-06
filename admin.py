@@ -27,6 +27,7 @@ reports only what this installation itself knows:
 
 import datetime
 import json
+import math
 import os
 import platform
 import secrets
@@ -295,17 +296,48 @@ def collect_disk_jobs(work_roots):
             seen.add(name)
             data = dict(data)
             data["_job_id"] = name
-            if not data.get("created"):
+            # "created" comes from a user-editable job.json: coerce
+            # it to a finite epoch number, falling back to the file
+            # mtime when it is missing or garbage. A non-numeric
+            # string used to reach datetime.fromtimestamp() in
+            # _series() and crash the whole dashboard.
+            created = _coerce_ts(data.get("created"))
+            if created is None:
                 try:
-                    data["created"] = os.path.getmtime(meta)
+                    created = os.path.getmtime(meta)
                 except OSError:
-                    data["created"] = 0
+                    created = 0
+            data["created"] = created
             jobs.append(data)
     return jobs
 
 
+def _coerce_ts(value):
+    """A job "created" value as a finite epoch float, or None.
+    Numbers and numeric strings are accepted; anything else
+    (garbage strings, bools, NaN/inf) is None so the caller falls
+    back to the file mtime."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ts):
+        return None
+    return ts
+
+
 def _day_key(ts):
-    return datetime.date.fromtimestamp(ts).isoformat()
+    """'YYYY-MM-DD' for an epoch timestamp, or "" when the value is
+    not a usable timestamp (garbage from a hand-edited record)."""
+    ts = _coerce_ts(ts)
+    if not ts:
+        return ""
+    try:
+        return datetime.date.fromtimestamp(ts).isoformat()
+    except (OSError, OverflowError, ValueError):
+        return ""
 
 
 def _series(jobs, now):
@@ -335,10 +367,13 @@ def _series(jobs, now):
     monthly.reverse()
     mmap = {p["label"]: p for p in monthly}
     for job in jobs:
-        ts = job.get("created") or 0
+        ts = _coerce_ts(job.get("created")) or 0
         if not ts:
             continue
-        d = datetime.date.fromtimestamp(ts)
+        try:
+            d = datetime.date.fromtimestamp(ts)
+        except (OSError, OverflowError, ValueError):
+            continue  # one bad timestamp skips one job, not the board
         clips = len(job.get("renders") or [])
         p = dmap.get(d.isoformat())
         if p:

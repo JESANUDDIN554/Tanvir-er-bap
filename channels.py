@@ -214,8 +214,14 @@ def poll_channel(channel, key, opener=None, max_results=25):
     items = fetch_uploads(channel, key, opener, max_results)
     seen = set(channel.get("seen_ids") or [])
     baseline = not seen and not channel.get("last_published")
-    min_dur = int(channel.get("min_dur") or 0)
-    max_dur = int(channel.get("max_dur") or 0)
+    try:
+        min_dur = max(0, int(channel.get("min_dur") or 0))
+    except (TypeError, ValueError):
+        min_dur = 0
+    try:
+        max_dur = max(0, int(channel.get("max_dur") or 0))
+    except (TypeError, ValueError):
+        max_dur = 0
     new = []
     for it in items:
         if it["video_id"] in seen:

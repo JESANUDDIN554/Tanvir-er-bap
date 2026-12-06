@@ -22,11 +22,14 @@ bookkeeping + integrity for that allowance:
 - Keys WITHOUT the signed field are unlimited: status() says
   so, and count_clip() never creates or touches a record for
   them - existing customers see no meter and no side effects.
-- Honest limit of the design: this is an offline counter.
-  Deleting the whole record file is indistinguishable from a
-  fresh install (same as every offline licensing counter);
-  the HMAC defeats editing, not deletion. Tamper-proof
-  balances would need the online license server.
+- Honest limit of the design: this is an offline counter. The
+  record is kept in TWO anchor files (usage_limits.json and
+  usage_limits2.json, same HMAC'd content) and loads take the
+  higher count, so deleting ONE file no longer resets the
+  allowance - but deleting BOTH still looks like a fresh
+  install (same as every offline licensing counter); the HMAC
+  defeats editing, not deletion. Tamper-proof balances would
+  need the online license server.
 """
 
 import hashlib
@@ -46,6 +49,7 @@ if getattr(sys, "frozen", False):
 DATA_DIR = os.environ.get("ITRAJI_LOCAL_DATA_DIR") or _BASE
 
 _FILE = "usage_limits.json"
+_FILE2 = "usage_limits2.json"  # second anchor: same content, same MAC
 _HMAC_LABEL = b"itraji-usage-hmac-v1"
 
 _lock = threading.Lock()
@@ -53,6 +57,10 @@ _lock = threading.Lock()
 
 def usage_path():
     return os.path.join(DATA_DIR, _FILE)
+
+
+def usage_path2():
+    return os.path.join(DATA_DIR, _FILE2)
 
 
 def _fingerprint(key_str):
@@ -82,11 +90,12 @@ def _mac(hk, fp, max_clips, clips_used):
     return hmac.new(hk, msg.encode("ascii"), hashlib.sha256).hexdigest()
 
 
-def _read_file():
-    """(doc, file_state): file_state is "absent", "ok" or "bad"
-    (exists but unparseable / wrong shape)."""
+def _read_one(path):
+    """(doc, file_state) for one anchor file: file_state is
+    "absent", "ok" or "bad" (exists but unparseable / wrong
+    shape)."""
     try:
-        with open(usage_path(), "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             doc = json.load(f)
     except FileNotFoundError:
         return None, "absent"
@@ -98,12 +107,59 @@ def _read_file():
     return doc, "ok"
 
 
+def _read_file():
+    """(merged doc, file_state) over BOTH anchor files.
+
+    The counter is stored twice (usage_limits.json +
+    usage_limits2.json, same HMAC'd content). Deleting one file no
+    longer resets the allowance: the surviving anchor still holds
+    the count. When both are readable and disagree, the merged doc
+    keeps the HIGHER clips_used per key fingerprint, so the
+    allowance can only stay or shrink, never reset. Either file
+    being corrupt still reads as "bad" (fail closed, as before);
+    both absent is a fresh install."""
+    doc1, st1 = _read_one(usage_path())
+    doc2, st2 = _read_one(usage_path2())
+    if st1 == "bad" or st2 == "bad":
+        return None, "bad"
+    if st1 == "absent" and st2 == "absent":
+        return None, "absent"
+    merged = {"v": 1, "records": {}}
+    for doc in (doc1, doc2):
+        if not doc:
+            continue
+        for fp, rec in doc.get("records", {}).items():
+            if not isinstance(rec, dict):
+                continue
+            cur = merged["records"].get(fp)
+            if cur is None:
+                merged["records"][fp] = rec
+                continue
+            used_new = rec.get("clips_used")
+            used_cur = cur.get("clips_used")
+            if isinstance(used_new, int) and not isinstance(
+                    used_new, bool) and (
+                    not isinstance(used_cur, int)
+                    or used_new > used_cur):
+                merged["records"][fp] = rec
+    return merged, "ok"
+
+
 def _write_file(doc):
     os.makedirs(DATA_DIR, exist_ok=True)
     tmp = usage_path() + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f)
     os.replace(tmp, usage_path())
+    # Second anchor, same content: best-effort, never breaks the
+    # render path (count_clip already swallows _write_file errors).
+    try:
+        tmp2 = usage_path2() + ".tmp"
+        with open(tmp2, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        os.replace(tmp2, usage_path2())
+    except OSError:
+        pass
 
 
 def _evaluate(key_str, payload, doc, file_state):

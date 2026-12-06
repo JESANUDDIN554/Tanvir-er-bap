@@ -357,33 +357,56 @@ def _load_library():
             # Library listing and job_status report it as damaged.
             _CORRUPT_JOBS.add(name)
             continue
-        video_path = data.get("video_path") or ""
-        if not video_path or not os.path.isfile(video_path):
+        try:
+            # Valid JSON, wrong shape (e.g. a list, or renders as a
+            # dict) used to raise past the json.load guard and brick
+            # every API call: validate before touching any field.
+            if not isinstance(data, dict):
+                raise ValueError("job.json is not an object")
+            video_path = data.get("video_path") or ""
+            if not video_path or not os.path.isfile(video_path):
+                continue
+            raw_renders = data.get("renders", [])
+            if not isinstance(raw_renders, list):
+                raise ValueError("renders is not a list")
+            renders = [r for r in raw_renders
+                       if isinstance(r, dict)
+                       and os.path.isfile(r.get("path", ""))]
+            moments = data.get("moments", [])
+            words = data.get("words", [])
+            if not isinstance(moments, list) \
+                    or not isinstance(words, list):
+                raise ValueError("moments/words are not lists")
+            duration = data.get("duration", 0)
+            if not isinstance(duration, (int, float)):
+                duration = 0
+            if renders:
+                status = "done"
+                stage = f"Done - {len(renders)} clips rendered"
+            elif moments:
+                status = "moments"
+                stage = data.get("stage") or "Moments ready"
+            elif words:
+                status, stage = "transcribed", "Transcript ready"
+            else:
+                continue
+            JOBS[name] = {
+                "stage": stage, "progress": 100, "status": status,
+                "error": "",
+                "video_path": video_path,
+                "title": data.get("title", ""),
+                "duration": duration,
+                "words": words, "moments": moments, "renders": renders,
+                "language": data.get("language", "auto"),
+                "category": data.get("category", ""),
+                "source": data.get("source", "url"),
+                "created": data.get("created", 0)
+                           or os.path.getmtime(meta)}
+        except Exception:  # noqa: BLE001 - one bad folder must
+            # never brick the Library: remember it as damaged and
+            # keep loading the rest.
+            _CORRUPT_JOBS.add(name)
             continue
-        renders = [r for r in data.get("renders", [])
-                   if os.path.isfile(r.get("path", ""))]
-        moments = data.get("moments", [])
-        words = data.get("words", [])
-        if renders:
-            status = "done"
-            stage = f"Done - {len(renders)} clips rendered"
-        elif moments:
-            status = "moments"
-            stage = data.get("stage") or "Moments ready"
-        elif words:
-            status, stage = "transcribed", "Transcript ready"
-        else:
-            continue
-        JOBS[name] = {
-            "stage": stage, "progress": 100, "status": status, "error": "",
-            "video_path": video_path,
-            "title": data.get("title", ""),
-            "duration": data.get("duration", 0),
-            "words": words, "moments": moments, "renders": renders,
-            "language": data.get("language", "auto"),
-            "category": data.get("category", ""),
-            "source": data.get("source", "url"),
-            "created": data.get("created", 0) or os.path.getmtime(meta)}
     # Library is loaded: now the reference check can see every
     # saved project, so orphaned session folders from previous
     # processes can be swept safely.
@@ -434,6 +457,15 @@ def _record_export(entry):
 # their interval and, for channels with auto_import on, imports new
 # uploads into Clip Maker. All Data API work is in channels.py.
 # ---------------------------------------------------------------------------
+def _safe_nonneg_int(value, default=0):
+    """Coerce a stored/UI-supplied number, defaulting on bad input
+    (same pattern channels_update already uses inline)."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return default
+
+
 def _channels_save(chans):
     with _SETTINGS_LOCK:
         s = load_settings()
@@ -448,10 +480,10 @@ def _channel_view(c):
     """A channel row for the UI (no key material exists on rows)."""
     return {"id": c.get("id"), "channel_id": c.get("channel_id"),
             "title": c.get("title"), "ref": c.get("ref"),
-            "interval_min": int(c.get("interval_min") or 0),
+            "interval_min": _safe_nonneg_int(c.get("interval_min")),
             "auto_import": bool(c.get("auto_import")),
-            "min_dur": int(c.get("min_dur") or 0),
-            "max_dur": int(c.get("max_dur") or 0),
+            "min_dur": _safe_nonneg_int(c.get("min_dur")),
+            "max_dur": _safe_nonneg_int(c.get("max_dur")),
             "last_checked": c.get("last_checked") or "",
             "last_published": c.get("last_published") or "",
             "last_new": c.get("last_new") or [],
@@ -643,6 +675,12 @@ def load_settings():
         # instead of the failure being invisible.
         data = {}
         _SETTINGS_LOAD_WARNING["active"] = True
+    if not isinstance(data, dict):
+        # Valid JSON, wrong type (123 / "x" / [1,2]): merged.update
+        # would raise and brick the boot. Fall back to defaults
+        # and flag it like an unreadable file.
+        data = {}
+        _SETTINGS_LOAD_WARNING["active"] = True
     merged = dict(DEFAULT_SETTINGS)
     merged.update(data or {})
     # Migration: the old cloud-AI option is gone. A stored key from an
@@ -655,6 +693,8 @@ def load_settings():
 
 
 def save_settings(data):
+    """Persist settings atomically; returns True on success, False
+    when the write failed (callers that need to know can check)."""
     data = {k: v for k, v in (data or {}).items() if k != "api_key"}
     # tmp + os.replace: the old bare open("w") truncated the file
     # in place, so a crash or kill mid-save corrupted the settings
@@ -666,8 +706,9 @@ def save_settings(data):
             json.dump(data, f)
         os.replace(tmp, SETTINGS_PATH)
         _SETTINGS_LOAD_WARNING["active"] = False
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _dl_max_height(settings=None):
@@ -2099,11 +2140,51 @@ class Api:
         _job_log(job_id, "Job queued")
         return job_id
 
+    @staticmethod
+    def _valid_import_url(url):
+        """Validate an import URL: non-empty http(s) with a host,
+        refusing literal loopback/private/link-local IPs (SSRF
+        guard for the yt-dlp fetch). Returns the stripped URL, or
+        None when it must be refused. DNS names are NOT resolved
+        here, so a name that resolves to a private address (e.g.
+        *.nip.io) is a residual risk, not covered by this check."""
+        from urllib.parse import urlparse
+        import ipaddress
+        url = (url or "").strip()
+        if not url:
+            return None
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return None
+        if parsed.scheme not in ("http", "https") \
+                or not parsed.netloc:
+            return None
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return None
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None and (ip.is_loopback or ip.is_private
+                               or ip.is_link_local or ip.is_reserved
+                               or ip.is_multicast or ip.is_unspecified):
+            return None
+        return url
+
     def import_url(self, url, use_cookies=False, language="auto"):
+        url = self._valid_import_url(url)
+        if url is None:
+            return {"ok": False,
+                    "error": "Enter a valid http(s) video URL - "
+                             "local/private addresses are refused."}
+        lang = (language or "auto").strip()
+        if lang not in {c for c, _label in LANGUAGES}:
+            lang = "auto"
         job_id = self._new_job()
         t = threading.Thread(target=self._run_import,
-                             args=(job_id, url, bool(use_cookies),
-                                   language or "auto"),
+                             args=(job_id, url, bool(use_cookies), lang),
                              daemon=True)
         t.start()
         superadmin.emit("video.uploaded", {"source": "url"},
@@ -2142,9 +2223,14 @@ class Api:
     def import_batch(self, urls, use_cookies=False, language="auto"):
         """Queue up to 10 URLs; they import sequentially in the background."""
         urls = [str(u or "").strip() for u in (urls or [])]
+        # _run_batch calls _run_import directly (not import_url),
+        # so apply the same URL validation here: invalid URLs are
+        # dropped before the batch is queued.
+        urls = [self._valid_import_url(u) for u in urls]
         urls = [u for u in urls if u][:10]
         if not urls:
-            return {"ok": False, "error": "Paste at least one video URL."}
+            return {"ok": False, "error": "Paste at least one valid "
+                                          "http(s) video URL."}
         batch_id = uuid.uuid4().hex[:8]
         BATCHES[batch_id] = {"urls": urls, "job_ids": [],
                              "status": "working", "done": 0,
@@ -2394,18 +2480,32 @@ class Api:
         key = (clip_len or "30-60").strip()
 
         def _range(a, b):
-            return (max(5, min(a, b)), max(5, max(a, b)))
+            # Clamp to (5, 1080): the old code let "999999-999999"
+            # through unbounded.
+            return (max(5, min(min(a, b), 1080)),
+                    max(5, min(max(a, b), 1080)))
+
+        def _digits_ok(*groups):
+            # int() raises ValueError past ~4300 digits: reject
+            # absurd digit strings before converting.
+            return all(len(g) <= 10 for g in groups)
 
         m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", key)
         if m:  # explicit range from the range pills
+            if not _digits_ok(m.group(1), m.group(2)):
+                return (30, 60)
             return _range(int(m.group(1)), int(m.group(2)))
         if key.startswith("custom:"):
             raw = key.split(":", 1)[1].strip()
             m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", raw)
             if m:
+                if not _digits_ok(m.group(1), m.group(2)):
+                    return (30, 60)
                 return _range(int(m.group(1)), int(m.group(2)))
             try:
-                p = max(5, int(raw))
+                if len(raw) > 10:
+                    raise ValueError("clip length too long")
+                p = max(5, min(int(raw), 1080))
                 return (p, p)  # single number = exact length
             except ValueError:
                 pass
@@ -2468,6 +2568,16 @@ class Api:
         if not job or job["status"] not in ("transcribed", "moments", "done"):
             return {"ok": False, "error": "Import a video first."}
         clip_min, clip_max = self._clip_len_range(clip_len)
+        # Same per-job lock render() uses (non-blocking): detect
+        # rewrites job["moments"] while render reads them, so the
+        # two must never run together for one project. The lock is
+        # released in _run_detect_offline's finally.
+        lock = job.setdefault("_render_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return {"ok": False, "error": "busy",
+                    "message": "A render or detection is already "
+                               "running for this video - wait for it "
+                               "to finish."}
         job["status"] = "working"
         job.pop("detect_error", None)  # don't ship a stale failure
         admin.bump_counter("detect_offline")
@@ -2484,6 +2594,7 @@ class Api:
     def _run_detect_offline(self, job_id, clip_min, clip_max, max_clips,
                             category="general", audio_profile=None):
         job = JOBS[job_id]
+        lock = job.get("_render_lock")
         try:
             _job_log(job_id, "Detection started (Offline)")
             job["stage"] = "Scanning transcript (offline)"
@@ -2525,6 +2636,14 @@ class Api:
             job["stage"] = "Transcript ready"
             job["progress"] = 100
             _job_log(job_id, "ERROR: " + job.get("detect_error", ""))
+        finally:
+            # Release the shared per-job lock (mirrors _run_render):
+            # detect and render are mutually exclusive per project.
+            if lock is not None:
+                try:
+                    lock.release()
+                except RuntimeError:
+                    pass  # already released
 
     # -- built-in AI moment detection (local LLM) ------------
     def detect_local(self, job_id, max_clips=8, clip_len="60s",
@@ -2543,6 +2662,14 @@ class Api:
                                "yet. Click 'Download Built-in AI' below "
                                "(one-time, ~9 GB), then try again."}
         clip_min, clip_max = self._clip_len_range(clip_len)
+        # Same shared per-job lock as detect_offline/render (see
+        # above): released in _run_detect_local's finally.
+        lock = job.setdefault("_render_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return {"ok": False, "error": "busy",
+                    "message": "A render or detection is already "
+                               "running for this video - wait for it "
+                               "to finish."}
         job["status"] = "working"
         job.pop("detect_error", None)  # don't ship a stale failure
         admin.bump_counter("detect_local")
@@ -2559,6 +2686,7 @@ class Api:
     def _run_detect_local(self, job_id, clip_min, clip_max, max_clips,
                           category="general", audio_profile=None):
         job = JOBS[job_id]
+        lock = job.get("_render_lock")
         try:
             _job_log(job_id, "Detection started (Built-in AI)")
             moments = detect_moments_local(
@@ -2601,6 +2729,13 @@ class Api:
             job["stage"] = "Transcript ready"
             job["progress"] = 100
             _job_log(job_id, "ERROR: " + job.get("detect_error", ""))
+        finally:
+            # Release the shared per-job lock (mirrors _run_render).
+            if lock is not None:
+                try:
+                    lock.release()
+                except RuntimeError:
+                    pass  # already released
 
     # -- AI Training Data (passive fine-tune collection) ------------
     def training_stats(self):
@@ -3637,6 +3772,10 @@ class Api:
         + spoken beat) stamped with the title -> 1080x1920 JPG saved
         next to the render and recorded on it."""
         job = JOBS.get(job_id)
+        try:
+            render_index = int(render_index)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Render not found."}
         renders = (job or {}).get("renders") or []
         if not job or not (0 <= render_index < len(renders)):
             return {"ok": False, "error": "Render not found."}
@@ -3645,14 +3784,21 @@ class Api:
         if not clip or not os.path.isfile(clip):
             return {"ok": False, "error": "Render file is missing."}
         moments = job.get("moments") or []
-        mi = r.get("moment_index", 0)
+        try:
+            mi = int(r.get("moment_index", 0))
+        except (TypeError, ValueError):
+            mi = -1
         m = moments[mi] if 0 <= mi < len(moments) else {}
         if m:
             words = m.get("edited_words") or [
                 w for w in job.get("words", [])
-                if w["end"] > m.get("start", 0)
-                and w["start"] < m.get("end", 0)]
-            base = float(m.get("start", 0))
+                if isinstance(w, dict)
+                and w.get("end", 0) > m.get("start", 0)
+                and w.get("start", 0) < m.get("end", 0)]
+            try:
+                base = float(m.get("start", 0))
+            except (TypeError, ValueError):
+                base = 0.0
         else:
             # Hook/teaser/merged renders carry moment_index -1 (no
             # source moment): the old code fell through with an
@@ -3661,8 +3807,9 @@ class Api:
             # render record, already on the clip's own timeline.
             words = r.get("words") or []
             base = 0.0
-        cap = [dict(w, start=max(0.0, w["start"] - base),
-                    end=w["end"] - base) for w in words]
+        cap = [dict(w, start=max(0.0, w.get("start", 0) - base),
+                    end=w.get("end", 0) - base)
+               for w in words if isinstance(w, dict)]
         out = os.path.splitext(clip)[0] + "_cover.jpg"
         try:
             info = _pipeline.make_cover(
@@ -3731,9 +3878,9 @@ class Api:
         (start, end) floats, or None when unusable."""
         try:
             s, e = float(start), float(end)
+            dur = float(job.get("duration") or 0)
         except (TypeError, ValueError):
             return None
-        dur = float(job.get("duration") or 0)
         if dur <= 0:
             return None
         s = max(0.0, min(s, dur))
@@ -4585,8 +4732,8 @@ class Api:
         s = load_settings()
         return {"ok": True,
                 "has_key": bool((s.get("yt_api_key") or "").strip()),
-                "interval_min": int(s.get("channels_interval_min")
-                                    or 60),
+                "interval_min": _safe_nonneg_int(
+                    s.get("channels_interval_min"), 60) or 60,
                 "channels": [_channel_view(c)
                              for c in (s.get("channels") or [])
                              if isinstance(c, dict)]}
@@ -4635,10 +4782,11 @@ class Api:
                "channel_id": info["channel_id"],
                "title": info["title"], "uploads": info["uploads"],
                "ref": (ref or "").strip(),
-               "interval_min": int(prefs.get("interval_min") or 0),
+               "interval_min": _safe_nonneg_int(
+                   prefs.get("interval_min")),
                "auto_import": bool(prefs.get("auto_import")),
-               "min_dur": int(prefs.get("min_dur") or 0),
-               "max_dur": int(prefs.get("max_dur") or 0),
+               "min_dur": _safe_nonneg_int(prefs.get("min_dur")),
+               "max_dur": _safe_nonneg_int(prefs.get("max_dur")),
                "seen_ids": [], "last_published": "",
                "last_checked": "", "last_new": [], "last_error": ""}
         chans = [c for c in (s.get("channels") or [])
@@ -5614,6 +5762,27 @@ class Api:
         opts.setdefault("caption_style", "bold-pop")
         opts.setdefault("ratio", "9:16")
         opts.setdefault("quality", "1080p")
+        # Unvalidated values flow into render filenames and the
+        # encoder (ratio "../../x" injects path separators):
+        # allowlist each one, falling back to the safe default.
+        # caption_style has no static allowlist here (built-in
+        # styles live in the corepack, custom ones in settings),
+        # so it is left to pipeline._get_style's fallback.
+        if not isinstance(opts.get("ratio"), str) \
+                or opts["ratio"] not in RATIOS:
+            opts["ratio"] = "9:16"
+        if not isinstance(opts.get("quality"), str) \
+                or opts["quality"] not in ("720p", "1080p",
+                                           "1440p", "2160p"):
+            opts["quality"] = "1080p"
+        if not isinstance(opts.get("reframe"), str) \
+                or opts["reframe"].strip() not in (
+                    "auto", "track", "backdrop", "crop"):
+            opts["reframe"] = "auto"
+        if not isinstance(opts.get("quality_tier"), str) \
+                or opts["quality_tier"] not in (
+                    "maximum", "balanced", "fast"):
+            opts["quality_tier"] = "maximum"
         opts["custom_styles"] = settings.get("custom_styles", [])
         set_custom_styles(opts["custom_styles"])
         # speaker colors: toggle + two hexes from settings -> ASS tuple
@@ -6019,13 +6188,27 @@ class Api:
             # SRT/VTT writers don't clip them to one source moment
             total = r.get("merged_duration") or 0
             if not total:
-                total = max((w["end"] for w in r["words"]),
+                total = max((w.get("end", 0) for w in r["words"]
+                             if isinstance(w, dict)),
                             default=0)
             return r, {"start": 0, "end": total}, r["words"]
-        m = job["moments"][r["moment_index"]]
+        # moment_index comes from stored job data: coerce it and
+        # bounds-check it instead of trusting it as a list index
+        # (a string or out-of-range value used to raise TypeError /
+        # IndexError into a 500). No source moment -> empty window.
+        try:
+            mi = int(r.get("moment_index", 0))
+        except (TypeError, ValueError):
+            mi = -1
+        moments = job.get("moments") or []
+        if not (0 <= mi < len(moments)):
+            return r, {"start": 0, "end": 0}, []
+        m = moments[mi]
         words = m.get("edited_words") or [
-            w for w in job["words"]
-            if w["end"] > m["start"] and w["start"] < m["end"]]
+            w for w in job.get("words", [])
+            if isinstance(w, dict)
+            and w.get("end", 0) > m.get("start", 0)
+            and w.get("start", 0) < m.get("end", 0)]
         return r, m, words
 
     def _download_url(self, job_id, path):
@@ -6036,9 +6219,16 @@ class Api:
 
     def export_srt(self, job_id, render_idx):
         job = JOBS.get(job_id)
+        try:
+            render_idx = int(render_idx)
+        except (TypeError, ValueError):
+            render_idx = -1
         if not job or not (0 <= render_idx < len(job.get("renders", []))):
             return {"ok": False, "error": "Clip not found."}
-        r, m, words = self._render_words(job, render_idx)
+        try:
+            r, m, words = self._render_words(job, render_idx)
+        except (IndexError, KeyError, TypeError):
+            return {"ok": False, "error": "Clip not found."}
         srt_path = os.path.splitext(r["path"])[0] + ".srt"
         try:
             write_srt(words, m["start"], m["end"], srt_path)
@@ -6051,9 +6241,16 @@ class Api:
 
     def export_vtt(self, job_id, render_idx):
         job = JOBS.get(job_id)
+        try:
+            render_idx = int(render_idx)
+        except (TypeError, ValueError):
+            render_idx = -1
         if not job or not (0 <= render_idx < len(job.get("renders", []))):
             return {"ok": False, "error": "Clip not found."}
-        r, m, words = self._render_words(job, render_idx)
+        try:
+            r, m, words = self._render_words(job, render_idx)
+        except (IndexError, KeyError, TypeError):
+            return {"ok": False, "error": "Clip not found."}
         vtt_path = os.path.splitext(r["path"])[0] + ".vtt"
         try:
             write_vtt(words, m["start"], m["end"], vtt_path)
@@ -6204,6 +6401,10 @@ class Api:
         """Queue a rendered clip for posting at an ISO datetime."""
         from datetime import datetime
         job = JOBS.get(job_id)
+        try:
+            render_idx = int(render_idx)
+        except (TypeError, ValueError):
+            render_idx = -1
         if not job or not (0 <= render_idx < len(job.get("renders", []))):
             return {"ok": False, "error": "Clip not found."}
         try:
@@ -6589,6 +6790,10 @@ class Api:
         }
 
     def open_folder(self, job_id):
+        # Reject a malformed id (never let it near a filesystem
+        # path); an empty id still opens the work root, as before.
+        if job_id and not _valid_job_id(job_id):
+            return {"ok": False, "error": "Unknown project."}
         job = JOBS.get(job_id)
         folder = os.path.join(_job_folder(job_id), "clips") if job \
             else _work_root()
@@ -7022,9 +7227,16 @@ def _post_origin_ok(environ):
     but it already runs with the user's full file access - that
     layer is not defensible from here and never was."""
     host = (environ.get("HTTP_HOST") or "").strip().lower()
-    if host and not host.startswith(("127.0.0.1", "localhost",
-                                      "[::1]")):
-        return False
+    if host:
+        # Strip any :port (including [::1]:port) and require an
+        # EXACT loopback name. The old prefix match let
+        # 127.0.0.1.evil.com through (DNS rebinding).
+        if host.startswith("["):
+            bare = host[1:].split("]", 1)[0]
+        else:
+            bare = host.split(":", 1)[0]
+        if bare not in ("127.0.0.1", "localhost", "::1"):
+            return False
     origin = (environ.get("HTTP_ORIGIN") or "").strip()
     if origin:
         from urllib.parse import urlparse

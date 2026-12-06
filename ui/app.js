@@ -10,6 +10,7 @@ let lastMomentsSig = "";
 let lastRendersSig = "";
 let lastLimitNote = "";
 let lastErrSig = "";
+let lastRenderErrSig = "";
 let lastQueueSig = "";
 let controlsInitFor = null;
 let thumbLoadedFor = null;
@@ -194,16 +195,21 @@ async function poll() {
   let st;
   try { st = await api.job_status(jobId); }
   catch (e) { return; }
-  if (st.status === "missing") return;
+  // Malformed shape (bad JSON / proxy error page parsed oddly):
+  // never let a later st.<field> access throw inside the 800ms
+  // loop. A "missing" job is gone for good: stop polling it.
+  if (!st || typeof st !== "object" || typeof st.status !== "string") return;
+  if (st.status === "missing") { stopPoll(); return; }
 
   if (!$("importProgress").classList.contains("hidden")) {
-    $("importBar").style.width = st.progress + "%";
+    $("importBar").style.width = (st.progress || 0) + "%";
     $("importStage").textContent = st.stage;
   }
   if (st.status === "transcribed" || st.status === "moments" || st.status === "done") {
     hide($("importProgress"));
     hide($("importError"));
     lastErrSig = "";
+    lastRenderErrSig = "";
     $("videoTitle").textContent = st.title || "Video";
     lastDuration = st.duration || lastDuration;
     $("videoMeta").textContent =
@@ -239,11 +245,11 @@ async function poll() {
     if (sig !== lastErrSig) { lastErrSig = sig; toast("Import failed", true); }
   }
   // detect progress (AI or offline)
-  if (st.status === "working" && (st.stage.startsWith("AI analyzing")
-      || st.stage.startsWith("Scanning transcript"))) {
+  if (st.status === "working" && ((st.stage || "").startsWith("AI analyzing")
+      || (st.stage || "").startsWith("Scanning transcript"))) {
     show($("detectProgress"));
     hide($("detectError"));
-    $("detectBar").style.width = st.progress + "%";
+    $("detectBar").style.width = (st.progress || 0) + "%";
     $("detectStage").textContent = st.stage;
   }
   if (st.detect_error) {
@@ -252,7 +258,7 @@ async function poll() {
     $("detectError").textContent = st.detect_error;
     show($("detectError"));
   }
-  if (st.status === "moments") {
+  if (st.status === "moments" && Array.isArray(st.moments)) {
     hide($("detectProgress"));
     hide($("detectSkeleton"));
     hide($("detectError"));   // clear any stale error from a previous failed run
@@ -265,18 +271,19 @@ async function poll() {
     }
   }
   // render progress
-  if (st.status === "working" && st.stage.startsWith("Rendering")) {
+  if (st.status === "working" && (st.stage || "").startsWith("Rendering")) {
     reveal($("step3"));
     setStep(3);
     show($("renderProgress"));
-    $("renderBar").style.width = st.progress + "%";
+    $("renderBar").style.width = (st.progress || 0) + "%";
     $("renderStage").textContent = st.stage;
   }
   if (st.render_error) {
     hide($("renderProgress"));
     $("renderError").textContent = st.render_error;
     show($("renderError"));
-    toast("Render failed", true);
+    const sig = "render:" + st.render_error;  // toast once per distinct error
+    if (sig !== lastRenderErrSig) { lastRenderErrSig = sig; toast("Render failed", true); }
   }
   if (st.limit_note && st.limit_note !== lastLimitNote) {
     // A usage-limit outcome is not a render failure: show the
@@ -293,6 +300,7 @@ async function poll() {
   if (st.status === "done") {
     hide($("renderProgress"));
     hide($("renderError"));   // clear any stale error from a previous failed run
+    lastRenderErrSig = "";
     const sig = JSON.stringify((st.renders || []).map((r) => r.path));
     if (sig !== lastRendersSig) {
       lastRendersSig = sig;
@@ -533,6 +541,7 @@ function selectJob(id) {
   lastWizardStep = 1;
   jobId = id;
   lastMomentsSig = ""; lastRendersSig = ""; lastErrSig = "";
+  lastRenderErrSig = "";
   mergeSelected = []; prompts = [];
   controlsInitFor = null; thumbLoadedFor = null;
   $("moments").innerHTML = ""; $("renders").innerHTML = "";
@@ -548,6 +557,7 @@ function selectJob(id) {
 function resetForNewImport() {
   stopPoll();
   lastMomentsSig = ""; lastRendersSig = ""; lastErrSig = "";
+  lastRenderErrSig = "";
   lastMoments = []; mergeSelected = []; prompts = [];
   controlsInitFor = null; thumbLoadedFor = null;
   detectModeReadyReset();
@@ -635,7 +645,18 @@ $("localFileBtn").addEventListener("click", async () => {
   const p = $("localPathInput").value.trim();
   if (!p) { toast("Paste a local video file path first", true); return; }
   resetForNewImport();
-  const res = await api.import_file(p, $("langSelect").value);
+  let res;
+  try { res = await api.import_file(p, $("langSelect").value); }
+  catch (e) {
+    // Backend unreachable (or threw): re-enable the buttons and
+    // unstick the progress bar instead of leaving the UI dead.
+    hide($("importProgress"));
+    $("importError").textContent = "Couldn't reach the local backend — is the app running?";
+    show($("importError"));
+    $("importBtn").disabled = false;
+    $("localFileBtn").disabled = false;
+    return;
+  }
   if (!res.ok) {
     hide($("importProgress"));
     $("importError").textContent = res.error;
@@ -653,7 +674,15 @@ $("batchBtn").addEventListener("click", async () => {
   const urls = $("batchUrls").value.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 10);
   if (!urls.length) { toast("Paste at least one URL", true); return; }
   $("batchBtn").disabled = true;
-  const res = await api.import_batch(urls, $("cookiesCheck").checked, $("langSelect").value);
+  let res;
+  try { res = await api.import_batch(urls, $("cookiesCheck").checked, $("langSelect").value); }
+  catch (e) {
+    // Backend unreachable (or threw): re-enable the button
+    // instead of leaving it disabled forever.
+    $("batchBtn").disabled = false;
+    toast("Couldn't reach the local backend — is the app running?", true);
+    return;
+  }
   if (!res.ok) {
     $("batchBtn").disabled = false;
     toast(res.error || "Batch failed", true);
@@ -662,7 +691,10 @@ $("batchBtn").addEventListener("click", async () => {
   batchId = res.batch_id;
   clearInterval(batchTimer);
   batchTimer = setInterval(async () => {
-    const b = await api.batch_status(batchId);
+    let b;
+    try { b = await api.batch_status(batchId); }
+    catch (e) { return; }  // backend hiccup: retry next tick
+    if (!b || typeof b.status !== "string") return;
     if (b.status === "missing") { clearInterval(batchTimer); return; }
     $("batchStatus").textContent = `Imported ${b.done}/${b.total}…`;
     refreshQueue();
@@ -2111,6 +2143,7 @@ $("newVideoBtn").addEventListener("click", () => {
   resetNav();
   jobId = null;
   lastMomentsSig = ""; lastRendersSig = ""; lastErrSig = ""; lastQueueSig = "";
+  lastRenderErrSig = "";
   lastMoments = []; mergeSelected = []; prompts = [];
   controlsInitFor = null; thumbLoadedFor = null;
   $("urlInput").value = ""; $("localPathInput").value = "";

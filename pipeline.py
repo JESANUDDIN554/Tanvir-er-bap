@@ -85,6 +85,7 @@ if os.name == "posix":
             return None
         if _fc_conf_for[0] != fonts_dir:
             try:
+                from xml.sax.saxutils import escape as _xml_escape
                 path = os.path.join(tempfile.gettempdir(),
                                     "itraji-fonts.conf")
                 with open(path, "w", encoding="utf-8") as f:
@@ -93,7 +94,8 @@ if os.name == "posix":
                             "<fontconfig>\n"
                             '  <include ignore_missing="yes">'
                             "/etc/fonts/fonts.conf</include>\n"
-                            "  <dir>" + fonts_dir + "</dir>\n"
+                            "  <dir>" + _xml_escape(fonts_dir)
+                            + "</dir>\n"
                             "</fontconfig>\n")
                 _fc_conf_for[0], _fc_conf_for[1] = fonts_dir, path
             except OSError:
@@ -447,17 +449,35 @@ def last_render_encoder():
             "fell_back": fell}
 
 
-def _run_encode(cmd, **kwargs):
+def _run_encode(cmd, timeout=3600, **kwargs):
     """subprocess.run for a one-shot video encode, with the speed
     pass's mid-render fallback: an NVENC failure retries the SAME
     command once on CPU (the returned result is the CPU attempt's,
-    so error text stays honest). Records the encoder that ran."""
+    so error text stays honest). Records the encoder that ran.
+
+    timeout (default 3600s): a hung ffmpeg used to block the job
+    forever - no encode of a few minutes of footage legitimately
+    takes an hour, even on a slow CPU, so 3600 bounds a hang without
+    cutting off real renders. A timeout is NOT retried on CPU (the
+    CPU path is slower than the GPU path that just timed out); it
+    raises a clear error instead. subprocess.run kills the child
+    itself when the timeout fires."""
     enc = _cmd_encoder(cmd)
-    r = subprocess.run(cmd, **kwargs)
+    try:
+        r = subprocess.run(cmd, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            "ffmpeg encode timed out after "
+            f"{timeout}s - the encode stalled")
     if r.returncode != 0 and enc == "gpu":
         cpu_cmd = cpu_version_of(cmd)
         if cpu_cmd is not None:
-            r = subprocess.run(cpu_cmd, **kwargs)
+            try:
+                r = subprocess.run(cpu_cmd, timeout=timeout, **kwargs)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(
+                    "ffmpeg encode timed out after "
+                    f"{timeout}s - the encode stalled")
             _note_encoder("cpu", fell_back=True)
             return r
     if enc:
@@ -580,14 +600,21 @@ def _download_once(url, out_dir, progress_cb, extra_opts, attempt_label,
     opts.update(extra_opts or {})
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
+        if not info:
+            raise RuntimeError(
+                "download failed: no video info returned")
         path = ydl.prepare_filename(info)
         # merged file may have .mp4 extension instead of original ext
         if not os.path.exists(path):
             base = os.path.splitext(path)[0]
-            for ext in (".mp4", ".mkv", ".webm"):
+            for ext in (".mp4", ".mkv", ".webm", ".mov", ".m4a",
+                        ".flv"):
                 if os.path.exists(base + ext):
                     path = base + ext
                     break
+        if not os.path.exists(path):
+            raise RuntimeError(
+                "download failed: file not found after download")
     title = info.get("title") or "video"
     duration = int(info.get("duration") or 0)
     return path, title, duration
@@ -609,6 +636,11 @@ def download_video(url, out_dir, progress_cb=None, use_cookies=False,
     Raises RuntimeError("youtube_bot_check") when YouTube's bot wall
     blocks every attempt.
     """
+    from urllib.parse import urlparse
+    _u = urlparse(str(url or ""))
+    if _u.scheme not in ("http", "https") or not _u.netloc:
+        raise RuntimeError(
+            "invalid video URL (need an http(s) URL with a host)")
     try:
         _h = int(max_height)
     except (TypeError, ValueError):
@@ -709,8 +741,12 @@ def _extract_wav(video_path, wav_path):
     """Extract 16kHz mono WAV with ffmpeg (avoids PyAV version issues)."""
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", video_path,
            "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", wav_path]
-    r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.PIPE, text=True)
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, text=True,
+                           timeout=600)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("audio extraction timed out after 600s")
     if r.returncode != 0 or not os.path.exists(wav_path):
         raise RuntimeError("audio extraction failed")
 
@@ -1352,8 +1388,11 @@ def _load_whisper_model(model_name, progress_cb=None):
     On Windows a first download can end up half-written (interrupted,
     or snapshot entries that are symlinks the OS cannot resolve), and
     every later load then dies with "Unable to open file 'model.bin'".
-    If the first load fails, wipe the cached model and download it
-    fresh, exactly once, then load again.
+    Only that kind of corrupt-download error earns a cache wipe and
+    one fresh download + reload: any other load failure (no network,
+    no disk, missing CUDA libraries) must NOT delete the whole cached
+    model, and a failed post-wipe load surfaces a clean error instead
+    of the raw exception.
 
     Speed pass: when CUDA is genuinely available the model loads on
     the GPU (float16; the base model is tiny next to a modern card's
@@ -1369,6 +1408,7 @@ def _load_whisper_model(model_name, progress_cb=None):
     if _whisper_cuda_available():
         attempts.append(("cuda", "float16"))
     attempts.append(("cpu", "int8"))
+    last_err = None
     for device, compute in attempts:
         try:
             model = WhisperModel(model_name, device=device,
@@ -1377,15 +1417,33 @@ def _load_whisper_model(model_name, progress_cb=None):
             if progress_cb and device == "cuda":
                 progress_cb(6, "Transcription model ready (GPU)")
             return model
-        except Exception:  # noqa: BLE001 - next attempt / repair path
+        except Exception as e:  # noqa: BLE001 - next attempt / repair path
+            last_err = e
             continue
+    # Only a corrupt-download error earns a cache wipe. Anything else
+    # (network, disk, CUDA libraries) leaves the cache alone and
+    # reports the real failure.
+    msg = str(last_err or "").lower()
+    corrupt = any(tok in msg for tok in (
+        "model.bin", "checksum", "hash mismatch", "corrupt",
+        "truncated", "unexpected eof", "unable to open file"))
+    if not corrupt:
+        raise RuntimeError(
+            "transcription model failed to load: "
+            + str(last_err)[:200])
     cache_dir = _whisper_cache_dir(model_name)
     if cache_dir and os.path.isdir(cache_dir):
         if progress_cb:
             progress_cb(6, "Repairing transcription model download")
         import shutil
         shutil.rmtree(cache_dir, ignore_errors=True)
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    try:
+        model = WhisperModel(model_name, device="cpu",
+                             compute_type="int8")
+    except Exception as e:  # noqa: BLE001 - clean error, no raw leak
+        raise RuntimeError(
+            "transcription model failed to load after repair: "
+            + str(e)[:200])
     _WHISPER_DEVICE["used"] = "cpu"
     return model
 
@@ -1496,19 +1554,25 @@ def _transcribe_once(video_path, model_name="base", progress_cb=None,
         # P-1: past _CHUNKED_THRESHOLD_S the whole-file path's memory
         # peaks in the multi-GB range, so long inputs take the
         # bounded-memory chunked path (same library decode, lazily
-        # materialised inputs - see the P-1 section above). Anything
-        # unexpected about the WAV, or glue drift against a future
-        # faster-whisper's internals, falls back to the proven
-        # whole-file code below instead of failing the job.
+        # materialised inputs - see the P-1 section above). Only a
+        # wrong WAV shape (_ChunkedUnsupported) falls back to the
+        # proven whole-file code below: any other chunked-path
+        # failure on a long file must RAISE instead of falling
+        # through to the whole-file path, which would OOM the job
+        # instead of reporting the real error. Below the threshold
+        # the chunked path never runs, so behaviour is unchanged.
         if (_wav_duration_s(wav_path) or 0.0) > _CHUNKED_THRESHOLD_S:
             try:
                 return _transcribe_chunked(
                     model, wav_path,
                     None if language in (None, "auto", "") else language,
                     progress_cb)
-            except (_ChunkedUnsupported, AttributeError, TypeError,
-                    ImportError, IndexError, ValueError):
+            except _ChunkedUnsupported:
                 pass
+            except Exception as e:  # noqa: BLE001 - no OOM fall-through
+                raise RuntimeError(
+                    "chunked transcription failed for this long file: "
+                    + str(e)[:200])
         audio = _read_wav_mono16k(wav_path)
     finally:
         try:
@@ -1755,7 +1819,13 @@ def _parse_local_moments(data, clip_max_s, clip_min_s=0.0,
                         start, end = span_lo, hi
                     else:
                         continue
-            v = max(0, min(99, int(m.get("virality", 50))))
+            # Non-numeric virality (e.g. "high" from a local model)
+            # used to drop the whole moment silently; coerce it and
+            # fall back to 50, then clamp 0-99 as before.
+            try:
+                v = max(0, min(99, int(float(m.get("virality", 50)))))
+            except (TypeError, ValueError):
+                v = 50
 
             def _sub(key):
                 try:
@@ -4361,12 +4431,20 @@ def set_custom_styles(styles):
 
 
 def _esc(text):
-    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    # Order matters: backslashes first, so a literal "\N" / "\n" in
+    # user text becomes "\\N" / "\\n" (a literal backslash + letter)
+    # and can never act as an ASS line break. A raw CR/LF would
+    # break the Dialogue line itself, so flatten it to a space.
+    return (str(text).replace("\\", "\\\\").replace("{", "\\{")
+            .replace("}", "\\}").replace("\r", " ").replace("\n", " "))
 
 
 def _get_style(name):
-    return (CUSTOM_STYLES.get(name)
-            or STYLES.get(name, STYLES["bold-pop"]))
+    return (CUSTOM_STYLES.get(name) or STYLES.get(name)
+            or STYLES.get("bold-pop")
+            or next(iter(STYLES.values()), None)
+            or {"primary": "&H00FFFFFF", "secondary": "&H0000FFFF",
+                "outline": "&H00000000", "bold": 1})
 
 
 def _group_lines(words):
@@ -4458,11 +4536,18 @@ CAPTION_PRESETS = {
                      text_color="#EDEDED", highlight_color="#FFFFFF"),
     "shorts-pop": _preset(font="poppins", animation="pop", size="xl",
                           dim_inactive=50),
+    # Emoji + keyword-highlight captions (owner choice 2026-12-06):
+    # auto-emoji on, amber accent for the active/keyword word, pop
+    # animation. Size stays "l" (the default) - the style never
+    # changes caption size or position.
+    "emoji-highlight": _preset(auto_emoji=True, animation="pop",
+                               highlight_color="#FFC400"),
 }
 
 _STYLE_TO_PRESET = {"bold-pop": "default", "lime-punch": "lime-box",
                     "clean": "clean", "neon-glow": "neon",
-                    "hollow": "ghost", "boxed": "boxed"}
+                    "hollow": "ghost", "boxed": "boxed",
+                    "emoji-highlight": "emoji-highlight"}
 
 
 def hex_to_ass(hex_color, alpha="00"):
@@ -4566,6 +4651,8 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
     res: (width, height) of the rendered clip - fonts and positions scale.
     emojis: append a relevant emoji after high-energy words.
     highlight: paint keyword/capitalized words in lime green.
+    style_name "emoji-highlight" forces emojis + highlight on (with
+    the small EMOJI_HIGHLIGHT_MAP) on top of the bold-pop style.
     speaker_colors: (color1, color2) ASS colors - when set, each word is
         painted by its "speaker" field (Speaker 1/2), overriding the
         highlight color. Words without a speaker field count as Speaker 1.
@@ -4584,6 +4671,16 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
     if not STYLES:
         raise RuntimeError(_LOCKED_MSG)
     st = _get_style(style_name)
+    # "emoji-highlight" (owner choice 2026-12-06): emoji + keyword-
+    # highlight captions. It is a behaviour switch on top of the
+    # bold-pop style, not a corepack style (render_clip allows the
+    # name explicitly), so it forces the existing emojis + keyword-
+    # highlight toggles on and uses the small EMOJI_HIGHLIGHT_MAP
+    # for the per-line emoji. Caption size/position are untouched.
+    emoji_highlight = (style_name == "emoji-highlight")
+    if emoji_highlight:
+        emojis = True
+        highlight = True
     # "none": no word captions at all. The hook and CTA overlays above
     # are separate features with their own toggles and still apply.
     no_captions = (style_name == "none")
@@ -4596,6 +4693,15 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
     # Auto-emoji: the render-level toggle OR the Caption Studio
     # per-params toggle - both mean "one keyword emoji per line".
     use_emojis = bool(emojis) or bool(eff and eff.get("auto_emoji"))
+
+    def _em_for(line_words):
+        """Per-line emoji for this render: the small highlight map
+        for the emoji-highlight style/preset, the full map otherwise."""
+        if emoji_highlight or (eff is not None
+                               and eff.get("preset") == "emoji-highlight"):
+            return _emoji_highlight_emoji(line_words)
+        return _line_emoji(line_words)
+
     W, H = int(res[0]), int(res[1])
     sx, sy = W / 1080.0, H / 1920.0
     cap_font = max(24, int(60 * sx))
@@ -4748,7 +4854,7 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
                     f"Dialogue: {1 if p_box else 0},"
                     f"{ts(w['start'])},{ts(w['end'])},Caption,,0,0,0,,"
                     f"{{\\1c{p_prim}&}}{_p_anim_tags()}{_p_word(w)}"
-                    + (_line_emoji([w]) if use_emojis else ""))
+                    + (_em_for([w]) if use_emojis else ""))
                 if p_box:
                     box_events.append(
                         _p_box_event([w], 0, w["start"], w["end"]))
@@ -4770,7 +4876,7 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
                                 "{\\1c" + p_dim + "&}" + _p_word(wj))
                     line_txt = " ".join(parts)
                     if use_emojis:
-                        _em = _line_emoji(line)
+                        _em = _em_for(line)
                         if _em:
                             line_txt += _em
                     body.append(
@@ -4804,7 +4910,7 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
                     col = prim_col
                 parts.append(f"{{\\k{cs}\\1c{col}&}}{txt}")
             if use_emojis and parts:
-                _em = _line_emoji(line)
+                _em = _em_for(line)
                 if _em:
                     parts[-1] += _em
             layer = 1 if use_box else 0
@@ -5067,7 +5173,8 @@ def write_srt(words, start, end, out_path):
 
 RATIOS = {
     "9:16": {"rw": 9, "rh": 16,
-             "1080p": (1080, 1920), "720p": (720, 1280)},
+             "1080p": (1080, 1920), "720p": (720, 1280),
+             "1440p": (1440, 2560), "2160p": (2160, 3840)},
     "16:9": {"rw": 16, "rh": 9,
              "1080p": (1920, 1080), "720p": (1280, 720),
              "1440p": (2560, 1440), "2160p": (3840, 2160)},
@@ -5075,7 +5182,8 @@ RATIOS = {
             "1080p": (1080, 1080), "720p": (720, 720),
             "1440p": (1440, 1440), "2160p": (2160, 2160)},
     "4:5": {"rw": 4, "rh": 5,
-            "1080p": (1080, 1350), "720p": (720, 900)},
+            "1080p": (1080, 1350), "720p": (720, 900),
+            "1440p": (1440, 1800), "2160p": (2160, 2700)},
 }
 
 # Qualities that exceed a 1080p-class source for the landscape/square
@@ -5192,6 +5300,32 @@ def _line_emoji(line_words):
             return em
     return ""
 
+
+# Word -> emoji for the "emoji-highlight" caption style (owner choice
+# 2026-12-06). Deliberately SMALL (18 entries): only the highest-
+# energy keywords earn an emoji, so lines stay clean. The matched
+# keyword word itself is painted in the accent colour by the
+# highlight path; the emoji is appended once at the end of the line.
+EMOJI_HIGHLIGHT_MAP = {
+    "fire": "🔥", "shock": "😱", "wow": "😮", "amazing": "😲",
+    "incredible": "🤩", "insane": "🤯", "crazy": "🤪",
+    "beautiful": "😍", "love": "❤️", "win": "🏆",
+    "money": "💰", "cash": "💰", "funny": "😂",
+    "hilarious": "🤣", "secret": "🤫", "fight": "🥊",
+    "police": "🚔", "arrest": "🚨",
+}
+
+
+def _emoji_highlight_emoji(line_words):
+    """The single emoji for an "emoji-highlight" caption line (or
+    ''): same first-keyword-wins rule as _line_emoji, but from the
+    small EMOJI_HIGHLIGHT_MAP only."""
+    for w in line_words:
+        em = EMOJI_HIGHLIGHT_MAP.get(_clean_word(w["word"]))
+        if em:
+            return em
+    return ""
+
 # Small built-in blocklist for the auto-censor beep (separate block, keep
 # it short - strong profanity only).
 CENSOR_WORDS = {
@@ -5252,28 +5386,49 @@ def audio_peaks(video_path, buckets=240, duration=None):
            "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
-    idx = 0  # running sample index
-    try:
-        while True:
-            chunk = proc.stdout.read(65536 * 2)
-            if not chunk:
-                break
-            samples = array.array("h")
-            samples.frombytes(chunk[:len(chunk) // 2 * 2])
-            for s in samples:
-                b = idx // per_bucket
-                if b >= buckets:
-                    break
-                v = abs(s) / 32768.0
-                if v > peaks[b]:
-                    peaks[b] = v
-                idx += 1
-    finally:
+    # A stalled ffmpeg would block proc.stdout.read() forever, so the
+    # streaming read runs on a daemon thread and the main thread
+    # enforces timeout=max(600, duration*3): on expiry the process
+    # is killed and a clear error raised instead of hanging the job.
+    def _reader():
+        idx = 0
         try:
-            proc.stdout.close()
+            while True:
+                chunk = proc.stdout.read(65536 * 2)
+                if not chunk:
+                    break
+                samples = array.array("h")
+                samples.frombytes(chunk[:len(chunk) // 2 * 2])
+                for s in samples:
+                    b = idx // per_bucket
+                    if b >= buckets:
+                        break
+                    v = abs(s) / 32768.0
+                    if v > peaks[b]:
+                        peaks[b] = v
+                    idx += 1
+        except Exception:  # noqa: BLE001 - decode errors end the strip
+            pass
+
+    import threading
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    reader.join(timeout=max(600.0, dur * 3.0))
+    if reader.is_alive():
+        try:
+            proc.kill()
         except Exception:  # noqa: BLE001
             pass
-        proc.wait()
+        try:
+            proc.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError("audio waveform decode timed out")
+    try:
+        proc.stdout.close()
+    except Exception:  # noqa: BLE001
+        pass
+    proc.wait()
     return {"duration": round(dur, 2),
             "peaks": [round(p, 3) for p in peaks]}
 
@@ -5311,8 +5466,12 @@ def detect_silences(video_path, start, end, min_dur=0.6, threshold_db=-38):
            "-to", str(end), "-i", video_path,
            "-af", f"silencedetect=noise={threshold_db}dB:d={min_dur}",
            "-f", "null", "-"]
-    r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.PIPE, text=True)
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, text=True,
+                           timeout=max(600, (end - start) * 3))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("silence detection timed out")
     ranges, cur = [], None
     for line in r.stderr.splitlines():
         m = re.search(r"silence_start:\s*([\d.]+)", line)
@@ -5671,7 +5830,26 @@ def find_moments_by_keywords(words, queries, clip_min_s, clip_max_s,
         }
         _attach_subscores(m, win_words, None, e - s, category=category)
         moments.append(m)
-    return moments[:max_clips], unmatched
+    # NMS (mirrors detect_moments_offline): best-first, drop windows
+    # overlapping >30% of the shorter window, then take max_clips by
+    # score - two queries matching the same stretch must not return
+    # the same clip twice, and the cut must rank by score, not by
+    # query order.
+    moments.sort(key=lambda m: m["virality"], reverse=True)
+    picked = []
+    for m in moments:
+        s, e = m["start"], m["end"]
+        overlap = False
+        for p in picked:
+            inter = max(0.0, min(e, p["end"]) - max(s, p["start"]))
+            if inter > 0.3 * min(e - s, p["end"] - p["start"]):
+                overlap = True
+                break
+        if not overlap:
+            picked.append(m)
+        if len(picked) >= max_clips:
+            break
+    return picked, unmatched
 
 
 # ---------------------------------------------------------------------------
@@ -5970,15 +6148,30 @@ def _render_tracked(video_path, start, end, keep_segs, removed, ass_path,
 
     center_left = (src_w - crop_w) / 2.0
 
-    # audio: kept segments only
-    audio_tmp = tempfile.mktemp(suffix=".m4a", prefix="kept_")
+    # audio: kept segments only (mkstemp, not mktemp: the file must
+    # exist atomically and be owned by us, and it is removed in a
+    # finally once the encode process has exited - see below).
+    _afd, audio_tmp = tempfile.mkstemp(suffix=".m4a", prefix="kept_")
+    os.close(_afd)
     afilter, alabel = _kept_audio_filter(start, end, removed)
     acmd = ["ffmpeg", "-y", "-v", "error", "-i", video_path,
             "-filter_complex", afilter, "-map", alabel,
             "-c:a", "aac", "-b:a", "192k", audio_tmp]
-    r_ = subprocess.run(acmd, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE, text=True)
+    try:
+        r_ = subprocess.run(acmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True,
+                            timeout=max(600, (end - start) * 3))
+    except subprocess.TimeoutExpired:
+        try:
+            os.remove(audio_tmp)
+        except OSError:
+            pass
+        raise RuntimeError("audio cut timed out")
     if r_.returncode != 0 or not os.path.exists(audio_tmp):
+        try:
+            os.remove(audio_tmp)
+        except OSError:
+            pass
         raise RuntimeError("audio cut failed: " + r_.stderr[-1200:])
 
     # encode: pipe cropped frames -> ffmpeg + subtitles + audio
@@ -6050,10 +6243,15 @@ def _render_tracked(video_path, start, end, keep_segs, removed, ass_path,
             pass
         err = proc.stderr.read().decode("utf-8", "ignore")
         proc.wait()
-    try:
-        os.remove(audio_tmp)
-    except OSError:
-        pass
+        # audio_tmp is an ffmpeg input: it is only safe to drop once
+        # the encode process has exited, which this finally
+        # guarantees - including when the frame loop itself raised
+        # (the old standalone remove after this block was skipped on
+        # that path and leaked the file).
+        try:
+            os.remove(audio_tmp)
+        except OSError:
+            pass
     if failed or proc.returncode != 0 or not os.path.exists(out_path):
         if _enc_used_gpu and not force_cpu:
             # Speed pass: the GPU encode died mid-render (driver
@@ -6965,7 +7163,8 @@ def render_clip(video_path, moment, words, style_name, out_path,
     if custom_styles:
         set_custom_styles(custom_styles)
     if style_name and style_name not in CUSTOM_STYLES \
-            and style_name not in STYLES:
+            and style_name not in STYLES \
+            and style_name != "emoji-highlight":
         # An unknown style id used to fall back to Bold Pop inside
         # _get_style with no signal anywhere, so a typo'd style (or a
         # stale project saved against a renamed style) rendered the
@@ -6973,6 +7172,9 @@ def render_clip(video_path, moment, words, style_name, out_path,
         # every legitimate caller sends an id from the corepack
         # styles or the user's custom styles (both checked here), so
         # a miss is a real error the user should hear about.
+        # "emoji-highlight" is the one pipeline-level exception: a
+        # behaviour switch on the bold-pop style, not a corepack
+        # style (see build_ass).
         raise ValueError(
             f"Unknown caption style '{style_name}' - it is not one "
             "of the built-in or custom styles, so this render was "

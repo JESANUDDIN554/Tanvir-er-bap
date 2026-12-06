@@ -122,31 +122,33 @@ def sample_face_centers(video_path, start_s, end_s, tracker,
     n = 0
     prev_cx = None
     total = max(int((end_s - start_s) / sample_every), 1)
-    while t < end_s:
-        frame_no = int(t * fps)
-        if total_frames and frame_no >= total_frames:
-            break
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            samples.append((t, None))
-        else:
-            cx = tracker.detect_center(frame, prev_cx)
-            if cx is not None and prev_cx is not None:
-                # reject teleporting to a different person across the
-                # frame; hold the last position instead (gap-fill
-                # logic below keeps it smooth)
-                if abs(cx - prev_cx) > frame.shape[1] * 0.45:
-                    cx = None
-            if cx is not None:
-                prev_cx = cx
-            samples.append((t, cx))
-        n += 1
-        if progress_cb and n % 4 == 0:
-            progress_cb(None, None, stage_hint=(
-                f"Face tracking {int(n / total * 100)}%"))
-        t += sample_every
-    cap.release()
+    try:
+        while t < end_s:
+            frame_no = int(t * fps)
+            if total_frames and frame_no >= total_frames:
+                break
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                samples.append((t, None))
+            else:
+                cx = tracker.detect_center(frame, prev_cx)
+                if cx is not None and prev_cx is not None:
+                    # reject teleporting to a different person across the
+                    # frame; hold the last position instead (gap-fill
+                    # logic below keeps it smooth)
+                    if abs(cx - prev_cx) > frame.shape[1] * 0.45:
+                        cx = None
+                if cx is not None:
+                    prev_cx = cx
+                samples.append((t, cx))
+            n += 1
+            if progress_cb and n % 4 == 0:
+                progress_cb(None, None, stage_hint=(
+                    f"Face tracking {int(n / total * 100)}%"))
+            t += sample_every
+    finally:
+        cap.release()
     return samples
 
 

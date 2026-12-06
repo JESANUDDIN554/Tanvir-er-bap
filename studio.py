@@ -48,6 +48,7 @@ written atomically, keyed by "<job_id>:<render_index>".
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import sys
@@ -111,10 +112,44 @@ def _save_settings_patch(patch):
         pass
 
 
+def _validate_platform_url(raw):
+    """Validate a user-configured platform base URL. Only http(s);
+    an IP-literal host must be public, except 127.0.0.1 (the local
+    platform); the hostname 'localhost' is allowed. Anything else
+    (ftp://, file://, 192.168.x, 10.x, 169.254.x, ::1, a bare
+    hostname with no scheme that parses oddly, ...) falls back to
+    DEFAULT_PLATFORM_URL, so a bad setting can never steer the
+    HMAC-signed webhook at an internal address. Non-IP hostnames
+    pass through (a remote platform is a legitimate deployment);
+    only literal private/loopback IPs are rejected, since those
+    are checkable without a DNS lookup."""
+    url = (str(raw or "").strip() or DEFAULT_PLATFORM_URL).rstrip("/")
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:  # noqa: BLE001
+        return DEFAULT_PLATFORM_URL
+    if parsed.scheme.lower() not in ("http", "https"):
+        return DEFAULT_PLATFORM_URL
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return DEFAULT_PLATFORM_URL
+    if host == "localhost":
+        return url
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return url  # hostname: no private-IP signal without DNS
+    if str(ip) == "127.0.0.1":
+        return url
+    if ip.is_private or ip.is_loopback or ip.is_link_local \
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        return DEFAULT_PLATFORM_URL
+    return url
+
+
 def platform_url(settings=None):
     st = settings if settings is not None else _settings()
-    return (str(st.get("fbos_platform_url") or "").strip()
-            or DEFAULT_PLATFORM_URL).rstrip("/")
+    return _validate_platform_url(st.get("fbos_platform_url"))
 
 
 def dashboard_url(settings=None):

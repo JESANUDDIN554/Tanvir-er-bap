@@ -4,7 +4,9 @@ Used by the license system: the app verifies license and integrity
 signatures with the embedded public key; the issuer tool signs.
 Extended twisted-Edwards coordinates (a = -1) keep verification
 fast enough for startup checks. Validated against the RFC 8032
-section 7.1 test vectors.
+section 7.1 test vectors. verify() rejects off-curve points
+(_xrecover raises when no on-curve x exists), low-order A/R
+([8]P == identity), and reduces the hash scalar mod _L.
 """
 
 import hashlib
@@ -24,6 +26,12 @@ def _xrecover(y):
     x = pow(xx, (_q + 3) // 8, _q)
     if (x * x - xx) % _q != 0:
         x = (x * _I) % _q
+    if (x * x - xx) % _q != 0:
+        # No x on the curve for this y (xx is a non-residue): the
+        # encoded point is off-curve, not a real curve point.
+        # Reject it instead of silently returning an x that does
+        # not satisfy the curve equation.
+        raise ValueError("point not on curve")
     if x % 2 != 0:
         x = _q - x
     return x
@@ -142,6 +150,17 @@ def sign(seed32, msg):
     return Rs + _encode_int(S)
 
 
+def _is_small_order(P):
+    """True iff P is a low-order point (order dividing 8): [8]P is
+    the identity. Honest keys and signatures are prime-order (order
+    _L), so they never trip this; accepting a low-order A or R
+    would let a forger satisfy the verify equation with a
+    small-order forgery. Compared via _encode_point: the identity's
+    extended coordinates are not a unique tuple, so a raw tuple
+    comparison would miss it."""
+    return _encode_point(_scalarmult(P, 8)) == _encode_point(_IDENTITY)
+
+
 def verify(pub32, msg, sig64):
     """True iff sig64 is a valid signature of msg under pub32."""
     try:
@@ -152,7 +171,14 @@ def verify(pub32, msg, sig64):
         S = _decode_int(sig64[32:])
         if S >= _L:
             return False
-        h = _decode_int(_sha512(sig64[:32] + pub32 + msg))
+        if _is_small_order(A) or _is_small_order(R):
+            return False
+        # h reduced mod _L: for an honestly-generated public key
+        # (prime-order subgroup, which is every key this app ever
+        # verifies against - the embedded issuer key and pinned
+        # server keys) [h]A == [h mod _L]A, so this changes nothing
+        # for genuine signatures and matches standard practice.
+        h = _decode_int(_sha512(sig64[:32] + pub32 + msg)) % _L
         # [S]B == R + [H(R||A||M)]A
         left = _encode_point(_scalarmult(_B, S))
         right = _encode_point(_edwards_add(R, _scalarmult(A, h)))
