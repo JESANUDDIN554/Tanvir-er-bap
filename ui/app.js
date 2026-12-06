@@ -2809,9 +2809,11 @@ const STUDIO_PRESET_LABELS = { default: "Default", "one-word": "One Word",
   karaoke: "Karaoke", beast: "Beast", neon: "Neon", "gold-glow": "Gold Glow",
   cyber: "Cyber", boxed: "Boxed", minimal: "Minimal", classic: "Classic",
   "royal-blue": "Royal Blue", mint: "Mint", fire: "Fire", bubble: "Bubble",
-  ghost: "Ghost", "shorts-pop": "Shorts Pop" };
+  ghost: "Ghost", "shorts-pop": "Shorts Pop",
+  "emoji-highlight": "Emoji Highlight" };
 const STYLE_TO_PRESET_JS = { "bold-pop": "default", "lime-punch": "lime-box",
-  clean: "clean", "neon-glow": "neon", hollow: "ghost", boxed: "boxed" };
+  clean: "clean", "neon-glow": "neon", hollow: "ghost", boxed: "boxed",
+  "emoji-highlight": "emoji-highlight" };
 
 function blendHex(hex, dimPct) {
   const f = 1 - 0.8 * (Math.max(0, Math.min(100, dimPct || 0)) / 100);

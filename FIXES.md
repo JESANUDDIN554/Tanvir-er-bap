@@ -66,7 +66,7 @@ Verification (Worker C): python -m py_compile licensing.py, superadmin.py, updat
 - Crypto: ed25519 fix WAS applied (see above) after scratch validation — not skipped.
 
 ## Follow-ups NOT done by coordinator (blocked — see note below)
-- UI style picker: pipeline accepts caption_style="emoji-highlight" end-to-end, but the UI style picker list (app.py / ui/) was not updated to list it — users cannot select it in the UI yet. Needs a small list addition in the picker; left for the parent to confirm.
+- UI style picker: FIXED 2026-12-06 — "Emoji Highlight" card added to the caption-style picker in ui/index.html (data-value="emoji-highlight", amber #FFC400 preview class .sp-emoji in ui/style.css), plus "emoji-highlight" in STUDIO_PRESET_LABELS and STYLE_TO_PRESET_JS in ui/app.js so Caption Studio opens the right preset. No app.py change needed: caption_style has no static allowlist (app.py:5768). Users can now select it in the UI; pipeline end-to-end was already wired.
 - Residual (Worker C, out of scope): publishing.py _daily_count time.localtime(j["published_at"]) unguarded and admin_stats sorting by updated_at — garbage strings could still raise.
 - Residual (Worker B): pure-Python setup between audio cut and Popen in _render_tracked is not wrapped; a failure there could still leak audio_tmp, but cannot realistically raise after the same ffmpeg binary just succeeded.
 
