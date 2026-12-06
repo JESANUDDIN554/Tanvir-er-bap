@@ -354,6 +354,7 @@ button.small { padding: 8px 14px; font-size: 13px; border-radius: 9px; }
 .sp-neon { color: #67E8F9; text-shadow: 0 0 8px #22D3EE, 0 0 18px #22D3EE; } .sp-neon em { color: #fff; text-shadow: 0 0 8px #fff; }
 .sp-hollow { color: transparent; -webkit-text-stroke: 1px #fff; } .sp-hollow em { -webkit-text-stroke: 1px #FDE047; }
 .sp-boxed { color: #fff; } .sp-boxed em { background: var(--accent); color: #05281C; padding: 0 5px; border-radius: 4px; }
+.sp-emoji { color: #fff; } .sp-emoji em { color: #FFC400; }
 .style-name { font-size: 12px; font-weight: 700; color: var(--muted); }
 .style-card.on .style-name { color: var(--text); }
 
