@@ -26,6 +26,7 @@ ITRAJI_PUB_BACKOFF (base backoff seconds, default 30),
 ITRAJI_PUB_POLL (seconds between processing polls, default 5).
 """
 
+import datetime
 import hashlib
 import hmac
 import json
@@ -131,6 +132,61 @@ def _env_float(name, default):
         return float(default)
 
 
+def _safe_int(value, default=0):
+    """int() that never raises: bad / missing / absurd values (a
+    5000-digit string raises ValueError on its own) fall back to
+    default. For settings and queue numbers that come from
+    user-editable JSON - a malformed value must never kill the
+    publishing worker."""
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value, default=0.0):
+    """float() that never raises; same fallback rule as _safe_int."""
+    if isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalise_scheduled_at(value):
+    """Normalise a job's scheduled_at to epoch seconds (float) or
+    None. Accepts epoch numbers, numeric strings and ISO datetime
+    strings; anything else (garbage strings, lists, dicts) is
+    unscheduled. The UI sends epoch seconds; the ISO form covers
+    hand-built API calls and older stored values. Normalising at
+    creation means every later comparison sees a number, never a
+    string that would raise TypeError against time.time()."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) or None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return float(text) or None
+        except ValueError:
+            pass
+        try:
+            dt = datetime.datetime.fromisoformat(
+                text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.timestamp() or None
+        except ValueError:
+            return None
+    return None
+
+
 def bind_settings(loader, saver=None):
     """app.py binds its load_settings/save machinery once at startup.
     saver(patch_dict) merges server-side so status write-backs never
@@ -171,16 +227,22 @@ def _empty_doc():
 
 
 def _read_doc():
-    try:
-        with open(STORE_PATH, "r", encoding="utf-8") as fh:
-            doc = json.load(fh)
-        if isinstance(doc, dict) and isinstance(doc.get("jobs"), list):
-            doc.setdefault("outbox", [])
-            doc.setdefault("pause_all", False)
-            doc.setdefault("last_upload", {})
-            return doc
-    except Exception:  # noqa: BLE001 - missing/corrupt store starts clean
-        pass
+    # A corrupt main store falls back to the .bak copy _write_doc
+    # keeps (previous good generation); only when both are unreadable
+    # does the queue start empty. A corrupt store used to wipe the
+    # whole queue silently.
+    for path in (STORE_PATH, STORE_PATH + ".bak"):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if isinstance(doc, dict) and isinstance(doc.get("jobs"),
+                                                    list):
+                doc.setdefault("outbox", [])
+                doc.setdefault("pause_all", False)
+                doc.setdefault("last_upload", {})
+                return doc
+        except Exception:  # noqa: BLE001 - try the backup, then empty
+            continue
     return _empty_doc()
 
 
@@ -189,6 +251,11 @@ def _write_doc(doc):
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh)
     os.replace(tmp, STORE_PATH)
+    try:
+        with open(STORE_PATH + ".bak", "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+    except OSError:
+        pass  # the backup is best-effort; the live store is safe
 
 
 def _mutate(fn):
@@ -411,7 +478,11 @@ def _http(method, url, data=None, json_body=None, headers=None,
           timeout=120):
     """One HTTP call through urllib. Returns (status, headers, body
     bytes). HTTP error statuses are returned, not raised, so adapters
-    can classify them; transport errors raise PubError(retryable)."""
+    can classify them; transport errors raise PubError(retryable).
+    data may also be a file-like object: urllib streams it, and the
+    caller must set an explicit Content-Length (adapters do) so the
+    upload is a single bounded-memory stream instead of a whole
+    clip buffered in RAM."""
     hdrs = dict(headers or {})
     body = None
     if json_body is not None:
@@ -423,6 +494,13 @@ def _http(method, url, data=None, json_body=None, headers=None,
                         "application/x-www-form-urlencoded")
     elif isinstance(data, (bytes, bytearray)):
         body = bytes(data)
+    elif hasattr(data, "read"):
+        # File-like body (open clip file): passed through to urllib,
+        # which streams it in chunks. Without an explicit
+        # Content-Length urllib falls back to chunked encoding,
+        # which these upload endpoints do not all accept - so every
+        # adapter sets Content-Length from _upload_size().
+        body = data
     req = urllib.request.Request(url, data=body, method=method,
                                  headers=hdrs)
     try:
@@ -489,6 +567,29 @@ def _read_file(path):
         return fh.read()
 
 
+_MAX_UPLOAD_BYTES = 4 * 1024 ** 3  # 4 GiB per clip upload
+
+
+def _upload_size(path):
+    """Size of a clip file for upload, with the upload cap enforced.
+    Raises PubError (not retryable) when the file is missing, empty
+    or over _MAX_UPLOAD_BYTES - a multi-GB clip must never be
+    buffered into RAM for upload, and must fail with a clear
+    message instead of crashing the PC."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        raise PubError("The clip file no longer exists on disk.")
+    if size <= 0:
+        raise PubError("The clip file is empty.")
+    if size > _MAX_UPLOAD_BYTES:
+        raise PubError(
+            "The clip file is %.1f GB - over the 4 GB upload "
+            "limit. Split it or render a shorter clip."
+            % (size / (1024 ** 3)))
+    return size
+
+
 # ------------------------------------------------------------- adapters
 # Common interface: test_connection(cfg), upload(cfg, job) ->
 # {"remote_id": str}, check_status(cfg, job) ->
@@ -521,12 +622,14 @@ class MetaFacebookAdapter:
             raise _classify(status, payload, self.label)
         video_id = str(payload["video_id"])
         upload_url = payload.get("upload_url") or ""
-        body = _read_file(job["file_path"])
-        status, headers, _b = _http(
-            "POST", upload_url, data=body,
-            headers={"Authorization": "OAuth %s" % token,
-                     "file_size": str(len(body)), "offset": "0",
-                     "Content-Type": "application/octet-stream"})
+        size = _upload_size(job["file_path"])
+        with open(job["file_path"], "rb") as fh:
+            status, headers, _b = _http(
+                "POST", upload_url, data=fh,
+                headers={"Authorization": "OAuth %s" % token,
+                         "file_size": str(size), "offset": "0",
+                         "Content-Type": "application/octet-stream",
+                         "Content-Length": str(size)})
         if status not in (200, 201):
             err = _classify(status, {}, self.label)
             if status == 429:
@@ -594,12 +697,14 @@ class MetaInstagramAdapter:
             raise _classify(status, payload, self.label)
         container = str(payload["id"])
         uri = payload.get("uri") or ""
-        body = _read_file(job["file_path"])
-        status, headers, _b = _http(
-            "POST", uri, data=body,
-            headers={"Authorization": "OAuth %s" % cfg["token"],
-                     "file_size": str(len(body)), "offset": "0",
-                     "Content-Type": "application/octet-stream"})
+        size = _upload_size(job["file_path"])
+        with open(job["file_path"], "rb") as fh:
+            status, headers, _b = _http(
+                "POST", uri, data=fh,
+                headers={"Authorization": "OAuth %s" % cfg["token"],
+                         "file_size": str(size), "offset": "0",
+                         "Content-Type": "application/octet-stream",
+                         "Content-Length": str(size)})
         if status not in (200, 201):
             err = _classify(status, {}, self.label)
             if status == 429:
@@ -720,11 +825,12 @@ class YouTubeAdapter:
         if not location:
             raise PubError("YouTube did not return an upload URL.",
                            retryable=True)
-        body = _read_file(job["file_path"])
-        status, headers, payload_bytes = _http(
-            "PUT", location, data=body,
-            headers={"Content-Type": "video/mp4",
-                     "Content-Length": str(len(body))})
+        size = _upload_size(job["file_path"])
+        with open(job["file_path"], "rb") as fh:
+            status, headers, payload_bytes = _http(
+                "PUT", location, data=fh,
+                headers={"Content-Type": "video/mp4",
+                         "Content-Length": str(size)})
         if status == 429:
             err = PubError("YouTube rate limit.", retryable=True,
                            status=429)
@@ -819,7 +925,7 @@ class TikTokAdapter:
 
     def upload(self, cfg, job):
         meta = job.get("metadata") or {}
-        size = os.path.getsize(job["file_path"])
+        size = _upload_size(job["file_path"])
         chunk = size if size <= 64 * 1024 * 1024 else 32 * 1024 * 1024
         total_chunks = max(1, -(-size // chunk))
         audited = self._audited(cfg)
@@ -850,26 +956,31 @@ class TikTokAdapter:
             raise _classify(status, payload, self.label)
         publish_id = str(data["publish_id"])
         upload_url = data.get("upload_url") or ""
-        body = _read_file(job["file_path"])
         offset = 0
         part = 0
-        while offset < size:
-            piece = body[offset:offset + chunk]
-            status, headers, _b = _http(
-                "PUT", upload_url, data=piece,
-                headers={"Content-Type": "video/mp4",
-                         "Content-Length": str(len(piece)),
-                         "Content-Range": "bytes %d-%d/%d"
-                         % (offset, offset + len(piece) - 1, size)})
-            if status == 429:
-                e = PubError("TikTok rate limit.", retryable=True,
-                             status=429)
-                e.retry_after = _retry_after(headers)
-                raise e
-            if status not in (200, 201):
-                raise _classify(status, {}, self.label)
-            offset += len(piece)
-            part += 1
+        # Stream the file in chunk-sized reads instead of buffering
+        # the whole clip in RAM (the old _read_file + slicing did).
+        with open(job["file_path"], "rb") as fh:
+            while offset < size:
+                piece = fh.read(chunk)
+                if not piece:
+                    break
+                status, headers, _b = _http(
+                    "PUT", upload_url, data=piece,
+                    headers={"Content-Type": "video/mp4",
+                             "Content-Length": str(len(piece)),
+                             "Content-Range": "bytes %d-%d/%d"
+                             % (offset, offset + len(piece) - 1,
+                                size)})
+                if status == 429:
+                    e = PubError("TikTok rate limit.", retryable=True,
+                                 status=429)
+                    e.retry_after = _retry_after(headers)
+                    raise e
+                if status not in (200, 201):
+                    raise _classify(status, {}, self.label)
+                offset += len(piece)
+                part += 1
         return {"remote_id": publish_id}
 
     def check_status(self, cfg, job):
@@ -1147,7 +1258,7 @@ def create_job(item):
     st = _settings()
     approval = (item.get("approval") or
                 st.get("pub_approval_mode") or "manual")
-    scheduled_at = item.get("scheduled_at") or None
+    scheduled_at = _normalise_scheduled_at(item.get("scheduled_at"))
 
     def build(doc):
         for j in doc["jobs"]:
@@ -1240,7 +1351,7 @@ def job_action(job_id, action):
             if st != "awaiting_approval":
                 return "Only jobs awaiting approval can be approved."
             now = _now()
-            if job.get("scheduled_at") and job["scheduled_at"] > now:
+            if _safe_float(job.get("scheduled_at"), 0) > now:
                 _set_status(job, "scheduled", "Approved.")
             else:
                 _set_status(job, "ready", "Approved.")
@@ -1268,7 +1379,7 @@ def job_action(job_id, action):
             job["last_error"] = ""
             job["next_attempt_at"] = 0
             now = _now()
-            if job.get("scheduled_at") and job["scheduled_at"] > now:
+            if _safe_float(job.get("scheduled_at"), 0) > now:
                 _set_status(job, "scheduled", "Retry queued.")
             else:
                 _set_status(job, "ready", "Retry queued.")
@@ -1396,8 +1507,8 @@ def _claim_next():
     st = _settings()
     if not st.get("pub_enabled"):
         return None
-    daily_limit = int(st.get("pub_daily_limit") or 0)
-    delay = float(st.get("pub_delay_s") or 0)
+    daily_limit = _safe_int(st.get("pub_daily_limit"), 0)
+    delay = _safe_float(st.get("pub_delay_s"), 0)
     now = _now()
     claimed = {}
 
@@ -1409,10 +1520,10 @@ def _claim_next():
             if status not in ("ready", "scheduled", "waiting",
                               "awaiting_connection"):
                 continue
-            if j.get("next_attempt_at", 0) > now:
+            if _safe_float(j.get("next_attempt_at"), 0) > now:
                 continue
             if status == "scheduled" and \
-                    (j.get("scheduled_at") or 0) > now:
+                    _safe_float(j.get("scheduled_at"), 0) > now:
                 continue
             acct_key = "%s:%s" % (j.get("platform"),
                                   j.get("account_id"))
@@ -1422,7 +1533,7 @@ def _claim_next():
             if daily_limit and _daily_count(doc, j.get("account_id")) \
                     >= daily_limit:
                 continue
-            j["attempts"] = int(j.get("attempts") or 0) + 1
+            j["attempts"] = _safe_int(j.get("attempts"), 0) + 1
             _set_status(j, "uploading",
                         "Attempt %d started." % j["attempts"])
             doc.setdefault("last_upload", {})[acct_key] = now
