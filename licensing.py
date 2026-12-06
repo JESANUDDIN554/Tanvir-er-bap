@@ -130,6 +130,56 @@ def _b64e(b):
     return base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
 
 
+def _dev_bypass_enabled(base_dir=None):
+    """Developer bypass for the integrity + anti-debug checks.
+    Requires BOTH the ITRAJI_DEV=1 env var AND a marker file named
+    .itraji-dev-marker in the app directory (developer-created,
+    never shipped). The env var ALONE never bypasses anything in a
+    shipped build: a user who merely sets the env var still fails
+    the checks. verify_integrity() passes its base_dir; callers
+    without one fall back to this module's own directory (the exe's
+    directory when frozen)."""
+    if os.environ.get("ITRAJI_DEV") != "1":
+        return False
+    if base_dir:
+        app_dir = base_dir
+    else:
+        import sys
+        if getattr(sys, "frozen", False):
+            app_dir = os.path.dirname(
+                os.path.abspath(sys.executable))
+        else:
+            app_dir = os.path.dirname(os.path.abspath(__file__))
+    try:
+        return os.path.isfile(
+            os.path.join(app_dir, ".itraji-dev-marker"))
+    except Exception:  # noqa: BLE001 - any lookup failure is "no"
+        return False
+
+
+def _exp_is_expired(exp):
+    """Strict expiry check for a license payload's "exp" field.
+    "never" never expires; a parseable ISO date (or datetime)
+    expires when it is before today; ANYTHING else (unparseable
+    string, wrong type) is treated as EXPIRED (fail closed).
+    Replaces the old raw string compare, which trusted the local
+    clock AND accepted any string that happened to sort after
+    today's date."""
+    import datetime
+    exp = str(exp or "").strip()
+    if exp == "never":
+        return False
+    try:
+        day = datetime.date.fromisoformat(exp)
+    except ValueError:
+        try:
+            day = datetime.datetime.fromisoformat(
+                exp.replace("Z", "+00:00")).date()
+        except ValueError:
+            return True
+    return day < datetime.date.today()
+
+
 def verify_license(key_str):
     """Verify a license key string end to end.
 
@@ -164,9 +214,8 @@ def verify_license(key_str):
             "This key was issued for a different computer. Keys are "
             "tied to one machine - ask the seller for a key for this "
             "machine code.")
-    import datetime
     exp = str(payload.get("exp") or "never")
-    if exp != "never" and exp < datetime.date.today().isoformat():
+    if _exp_is_expired(exp):
         raise LicenseError(
             "This license key expired on " + exp + ". Ask the seller "
             "for a renewal key.")
@@ -285,9 +334,8 @@ def require_unlocked():
     payload = _state["payload"]
     if str(payload.get("machine") or "") not in ("ANY", machine_code()):
         return "This key was issued for a different computer."
-    import datetime
     exp = str(payload.get("exp") or "never")
-    if exp != "never" and exp < datetime.date.today().isoformat():
+    if _exp_is_expired(exp):
         return "This license key has expired."
     return None
 
@@ -303,7 +351,7 @@ def mark_tampered():
 # ---------------------------------------------------------------------------
 
 def debugger_present():
-    if os.name != "nt" or os.environ.get("ITRAJI_DEV") == "1":
+    if os.name != "nt" or _dev_bypass_enabled():
         return False
     try:
         import ctypes
@@ -349,13 +397,16 @@ def _load_integrity_override(base_dir):
 
 
 def verify_integrity(base_dir):
-    """Returns (ok, bad_relpath_or_None). Skipped when ITRAJI_DEV=1.
+    """Returns (ok, bad_relpath_or_None). Skipped only for a
+    developer build: ITRAJI_DEV=1 AND a .itraji-dev-marker file in
+    the app directory (see _dev_bypass_enabled) - the env var alone
+    never skips the check in a shipped build.
     The manifest + its Ed25519 signature live in integrity.py, signed
     by the issuer - editing a covered file breaks the hash, and the
     manifest itself cannot be re-signed without the private key.
     A validly-signed loose override (integrity_update.json, left by
     an applied update pack) supersedes the compiled manifest."""
-    if os.environ.get("ITRAJI_DEV") == "1":
+    if _dev_bypass_enabled(base_dir):
         return (True, None)
     override = _load_integrity_override(base_dir)
     if override is False:
@@ -478,9 +529,8 @@ def verify_license_server(key_str, server_pub_hex):
             "This key was issued for a different computer. Keys are "
             "tied to one machine - ask the seller for a key for this "
             "machine code.")
-    import datetime
     exp = str(payload.get("exp") or "never")
-    if exp != "never" and exp < datetime.date.today().isoformat():
+    if _exp_is_expired(exp):
         raise LicenseError(
             "This license key expired on " + exp + ". Ask the seller "
             "for a renewal key.")
