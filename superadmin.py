@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -300,15 +301,28 @@ def _http_json(method, url, body=None, headers=None, timeout=_HTTP_TIMEOUT):
 
 
 def normalize_server_url(url):
-    """Accept what a user pastes: add http:// for local spellings,
-    strip trailing slash/whitespace. (Production servers use
-    https://, which passes through untouched.)"""
+    """Accept what a user pastes and normalise it to a server base
+    URL. A bare hostname gets https:// (never http://). Only
+    https:// is accepted, except http://localhost and
+    http://127.0.0.1 for a local dev server. Anything else raises
+    ValueError: the license key + device credential travel over
+    this URL, so a cleartext non-local server is refused rather
+    than silently used. Returns "" for a blank input."""
     u = (url or "").strip().rstrip("/")
     if not u:
         return ""
     if "://" not in u:
-        u = "http://" + u
-    return u
+        u = "https://" + u
+    parsed = urllib.parse.urlparse(u)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and host:
+        return u
+    if scheme == "http" and host in ("localhost", "127.0.0.1"):
+        return u
+    raise ValueError(
+        "That server URL must use https:// (http:// is only "
+        "allowed for localhost).")
 
 
 def fetch_public_key(server_url):
@@ -472,7 +486,10 @@ def connect(server_url, pinned_pub_hex, license_key, machine_code,
     fingerprint. Activates this device against the server with the
     given license key, pins the key, persists the connection and
     starts tracking. Returns (ok, message_or_state)."""
-    url = normalize_server_url(server_url)
+    try:
+        url = normalize_server_url(server_url)
+    except ValueError as e:
+        return False, str(e)
     try:
         licensing.pubkey_fingerprint(pinned_pub_hex)  # format gate
     except licensing.LicenseError as e:
@@ -597,9 +614,15 @@ def verify_now():
         return False, {"status": new_status,
                        "error": "The server reports this license "
                                 "is " + new_status + "."}
-    _patch({"sa_last_verify": now})
-    return False, {"error": "The server could not verify this "
-                            "device (" + (reason or "unknown") + ")."}
+    # The server said valid:false but gave no reason and no status:
+    # fail closed as suspended instead of leaving the previous
+    # "active" status standing (a reason-less refusal must never
+    # read as "still fine").
+    _patch({"sa_status": "suspended", "sa_last_verify": now})
+    return False, {"status": "suspended",
+                   "error": "The server refused this license "
+                            "without a reason - treated as "
+                            "suspended. Contact your provider."}
 
 
 def gate_block(issuer):
@@ -617,7 +640,17 @@ def gate_block(issuer):
                 "(checked with your Super Admin server). Contact "
                 "your provider, or press 'Check license status now' "
                 "in Settings -> Super Admin if this has been fixed.")
-    grace = _parse_iso_epoch(s.get("sa_grace_until") or "")
+    raw_grace = s.get("sa_grace_until") or ""
+    grace = _parse_iso_epoch(raw_grace)
+    if raw_grace and grace is None:
+        # A grace value is stored but unparseable: fail closed and
+        # block, instead of treating it as "no grace" (the old
+        # 0.0/falsy return never blocked). An empty grace (nothing
+        # stored yet) still does not block.
+        return ("Cliper could not verify your license with your "
+                "Super Admin server: the stored grace date is "
+                "damaged. Connect to the internet and press 'Check "
+                "license status now' in Settings -> Super Admin.")
     if grace and time.time() > grace:
         return ("Cliper could not verify your license with your "
                 "Super Admin server within the signed entitlement's "
@@ -628,6 +661,12 @@ def gate_block(issuer):
 
 
 def _parse_iso_epoch(text):
+    """Parse an ISO grace timestamp to epoch seconds. Returns None
+    when the text is empty or unparseable - the caller treats an
+    empty grace as "none stored" and a present-but-unparseable one
+    as expired (fail closed), never as 0.0."""
+    if not (text or "").strip():
+        return None
     try:
         dt = datetime.datetime.fromisoformat(
             str(text).replace("Z", "+00:00"))
@@ -635,7 +674,7 @@ def _parse_iso_epoch(text):
             dt = dt.replace(tzinfo=datetime.timezone.utc)
         return dt.timestamp()
     except Exception:  # noqa: BLE001
-        return 0.0
+        return None
 
 
 def status():
