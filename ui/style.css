@@ -1045,6 +1045,30 @@ main { max-width: 1180px; margin: 0 auto; padding: 26px 30px 70px; width: 100%; 
 .vbadge .vscore { position: relative; z-index: 1; font-size: 25px; }
 .vbadge .vlabel { position: relative; z-index: 1; margin-top: 1px; }
 
+/* moments clean list (2026-12-06 redesign): compact rows showing
+   only the essentials; the detail section stays collapsed until
+   the title or the chevron is clicked */
+.moment { align-items: center; }
+.moment-head { display: flex; align-items: center; gap: 8px; }
+.moment-title { cursor: pointer; }
+.moment-title:hover { color: var(--accent-soft); }
+.moment-toggle {
+  flex: none; width: 26px; height: 26px; border-radius: 8px;
+  background: var(--surface2); border: 1px solid var(--border);
+  color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1;
+  transition: transform .2s, color .2s, border-color .2s;
+}
+.moment-toggle:hover { color: var(--accent); border-color: var(--border-strong); }
+.moment.open .moment-toggle { transform: rotate(180deg); }
+.moment-detail {
+  margin-top: 10px; padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+.moment-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.moment-tags:empty { display: none; }
+.moment-tags .edited-tag:first-child { margin-left: 0; }
+.moment-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
 /* Settings as grouped cards */
 .settings-box { width: 540px; background: var(--surface); }
 .settings-box .field {

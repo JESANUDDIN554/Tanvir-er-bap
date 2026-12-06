@@ -778,6 +778,7 @@ function initControls() {
   $("censorCheck").checked = !!settings.auto_censor;
   $("faceTrackCheck").checked = settings.face_track !== false;
   if ($("reframeSel")) $("reframeSel").value = settings.reframe || "auto";
+  if ($("captionPositionSel")) $("captionPositionSel").value = settings.caption_position || "bottom";
   $("speakerColorsCheck").checked = !!settings.speaker_colors;
   $("hookOverlayCheck").checked = settings.hook_overlay !== false;
   $("ctaOverlayCheck").checked = settings.cta_overlay !== false;
@@ -1393,21 +1394,35 @@ function renderMoments(moments) {
       m.offline && !m.matched ? '<span class="edited-tag">offline</span>' : "",
       m.matched ? `<span class="matched-tag">🎯 Matched: ${escapeHtml(m.matched)}</span>` : "",
     ].join("");
+    /* Clean list (user redesign 2026-12-06): the row itself shows
+       only checkbox, thumbnail, title, time range + duration and
+       the virality badge. Everything else - hook, score bars,
+       reason, signal chips, platform/incident tags and the action
+       buttons - lives in a detail section collapsed by default;
+       clicking the title or the chevron opens it. */
     div.innerHTML = `
       <input type="checkbox" data-i="${i}" checked aria-label="Select clip">
       <div class="moment-thumb"><img src="/files/${jobId}/thumb.jpg" alt="" loading="lazy" onerror="this.remove()"><span class="moment-dur">${Math.round(m.end - m.start)}s</span></div>
       <div class="moment-body">
-        <div class="moment-title">${escapeHtml(m.title)}${tags} ${platformTag(m)}${incidentTag(m)}</div>
-        <div class="moment-meta">${fmtTime(m.start)} → ${fmtTime(m.end)} · ${Math.round(m.end - m.start)}s</div>
-        <div class="moment-hook">${escapeHtml(m.hook)}</div>
-        <div class="vbreak">
-          ${scoreBars(m)}
+        <div class="moment-head">
+          <div class="moment-title" title="Click for details">${escapeHtml(m.title)}</div>
+          <button type="button" class="moment-toggle" aria-label="Show details">▾</button>
         </div>
-        <div class="moment-reason">${escapeHtml(m.reason)}</div>
-        ${sigChips(m)}
-        <button class="ghost-btn small editCapBtn" data-i="${i}">Edit captions / trim</button>
-        <button class="ghost-btn small pkgBtn" data-i="${i}">📝 Posting package</button>
-        <div class="pkg-panel hidden" data-i="${i}"></div>
+        <div class="moment-meta">${fmtTime(m.start)} → ${fmtTime(m.end)} · ${Math.round(m.end - m.start)}s</div>
+        <div class="moment-detail hidden">
+          <div class="moment-tags">${tags} ${platformTag(m)}${incidentTag(m)}</div>
+          <div class="moment-hook">${escapeHtml(m.hook)}</div>
+          <div class="vbreak">
+            ${scoreBars(m)}
+          </div>
+          <div class="moment-reason">${escapeHtml(m.reason)}</div>
+          ${sigChips(m)}
+          <div class="moment-actions">
+            <button class="ghost-btn small editCapBtn" data-i="${i}">Edit captions / trim</button>
+            <button class="ghost-btn small pkgBtn" data-i="${i}">📝 Posting package</button>
+          </div>
+          <div class="pkg-panel hidden" data-i="${i}"></div>
+        </div>
       </div>
       <div class="vbadge ${badgeClass(m.virality)}" style="--p:${m.virality}">
         <span class="vscore" data-v="${m.virality}">0</span>
@@ -1430,6 +1445,15 @@ function renderMoments(moments) {
     btn.addEventListener("click", () => openCaptionEditor(parseInt(btn.dataset.i, 10))));
   box.querySelectorAll(".pkgBtn").forEach((btn) =>
     btn.addEventListener("click", () => togglePostingPackage(parseInt(btn.dataset.i, 10), btn)));
+  box.querySelectorAll(".moment-toggle, .moment-title").forEach((el) =>
+    el.addEventListener("click", () => {
+      const card = el.closest(".moment");
+      if (!card) return;
+      const det = card.querySelector(".moment-detail");
+      if (!det) return;
+      const nowHidden = det.classList.toggle("hidden");
+      card.classList.toggle("open", !nowHidden);
+    }));
   renderTimeline(moments);
 }
 
@@ -1719,6 +1743,7 @@ $("closeCaptionBtn").addEventListener("click", () => hide($("captionModal")));
 function collectRenderOptions() {
   return {
     caption_style: captionStyle,
+    caption_position: $("captionPositionSel") ? $("captionPositionSel").value : "bottom",
     ratio, quality, quality_tier: encodeTier,
     face_track: $("faceTrackCheck").checked,
     reframe: $("reframeSel") ? $("reframeSel").value : "auto",
@@ -1858,6 +1883,10 @@ $("ctaTextInput").addEventListener("change", async () => {
 $("reelsLayoutCheck").addEventListener("change", async () => {
   settings.reels_layout = $("reelsLayoutCheck").checked;
   try { await api.save_settings({ reels_layout: settings.reels_layout }); } catch (e) { /* offline */ }
+});
+if ($("captionPositionSel")) $("captionPositionSel").addEventListener("change", async () => {
+  settings.caption_position = $("captionPositionSel").value;
+  try { await api.save_settings({ caption_position: settings.caption_position }); } catch (e) { /* offline */ }
 });
 if ($("endCardText")) $("endCardText").addEventListener("change", async () => {
   settings.end_card_text = $("endCardText").value;
@@ -3397,7 +3426,9 @@ $("aiDiagBtn").addEventListener("click", () =>
 $("aiBrainAutoBtn").addEventListener("click", () =>
   aiAct(() => api.ai_set_brain("auto"), "Setting the brain choice to Auto…"));
 $("aiBrainFullBtn").addEventListener("click", () =>
-  aiAct(() => api.ai_set_brain("full"), "Setting the brain to Full 14B…"));
+  aiAct(() => api.ai_set_brain("full"), "Setting the brain to Full 14B (Qwen3)…"));
+$("aiBrainLegacyBtn").addEventListener("click", () =>
+  aiAct(() => api.ai_set_brain("legacy"), "Setting the brain to Full 14B (Qwen2.5)…"));
 $("aiBrainLightBtn").addEventListener("click", () =>
   aiAct(() => api.ai_set_brain("light"), "Setting the brain to Light 3B…"));
 $("aiReinstallBtn").addEventListener("click", () => {

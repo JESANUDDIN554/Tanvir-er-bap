@@ -494,6 +494,8 @@ DEFAULT_SETTINGS = {
     "clip_length": "30-60",        # range string "min-max" seconds
     "clip_count": 8,
     "caption_style": "bold-pop",
+    "caption_position": "bottom",  # bottom/middle/top (user rule
+                                   # 2026-12-06: bottom by default)
     "custom_styles": [],           # [{name, primary, secondary, outline, bold}]
     "ratio": "9:16",
     "quality": "1080p",
@@ -5248,9 +5250,14 @@ class Api:
     # "Enhance All Clips": a queue over the renders of one project,
     # processed by the SAME enhancer toolbox as the Video Enhancer
     # page (pipeline.enhance_video's filters; plans come from
-    # pipeline.smart_enhance_plan / manual_enhance_plan). Originals
-    # are never touched - output lands beside them as
-    # <name>_enhanced.mp4 and is recorded on the render record.
+    # pipeline.smart_enhance_plan / manual_enhance_plan). Output is
+    # written beside the original as <name>_enhanced.mp4; once it
+    # passes a full decode check it REPLACES the original (user
+    # rule 2026-12-06: "if I export enhanced then remove the old
+    # video") - the render record points at the enhanced file as
+    # the clip and the original file is deleted. An enhanced file
+    # that fails verification changes nothing: the original stays
+    # and the item reports the failure like any other.
 
     def enhance_caps(self):
         """Optional-filter availability of the runtime ffmpeg."""
@@ -5354,6 +5361,11 @@ class Api:
             r = renders[i]
             src = r.get("path") or ""
             if not src or not os.path.isfile(src):
+                continue
+            if src.endswith("_enhanced.mp4"):
+                # Already the enhanced clip - a previous batch
+                # promoted it over its original (2026-12-06 rule),
+                # so there is nothing to enhance again.
                 continue
             base, _ext = os.path.splitext(src)
             items.append({
@@ -5474,6 +5486,14 @@ class Api:
             if not os.path.isfile(tmp) \
                     or os.path.getsize(tmp) < 1024:
                 raise RuntimeError("Enhance produced no output file.")
+            # Replacement gate: the enhanced file must decode
+            # cleanly end-to-end before it may replace the
+            # original. Checked on the .part file, before the
+            # rename, so a bad enhance never touches anything.
+            if not _pipeline.verify_decode(tmp):
+                raise RuntimeError(
+                    "Enhanced file failed its decode check - "
+                    "the original was kept.")
             os.replace(tmp, item["out"])
             W2, H2, _f2 = probe_video(item["out"])
             item["new"] = {"w": W2, "h": H2,
@@ -5484,17 +5504,39 @@ class Api:
             item["pct"] = 100
             item["stage"] = "Done"
             item["state"] = "done"
-            # record on the render record + persist
+            # Record on the render record + persist, then promote:
+            # the verified enhanced file becomes the clip and the
+            # original file is removed (user rule 2026-12-06). The
+            # record is saved BEFORE the delete, so a failed delete
+            # only leaves a spare file behind - it can never point
+            # the library at a file that is not there. The .thumb
+            # beside the clip is kept (previews read it).
             _load_library()
             job = JOBS.get(batch["job_id"])
             if job and 0 <= item["idx"] < len(job.get("renders", [])):
-                job["renders"][item["idx"]]["enhanced"] = {
+                rec = job["renders"][item["idx"]]
+                rec["enhanced"] = {
                     "path": item["out"], "url": item["url"],
                     "w": W2, "h": H2,
                     "size": item["new"]["size"],
                     "seconds": item["seconds"],
                     "why": item["why"]}
+                old_path = rec.get("path") or item["src"]
+                rec["path"] = item["out"]
+                rec["url"] = item["url"]
                 _save_job(batch["job_id"])
+                if old_path and os.path.abspath(old_path) != \
+                        os.path.abspath(item["out"]) \
+                        and os.path.isfile(old_path):
+                    try:
+                        os.remove(old_path)
+                        _job_log(
+                            batch["job_id"],
+                            "Enhanced replaced the original - "
+                            + os.path.basename(old_path)
+                            + " removed")
+                    except OSError:
+                        pass
             _job_log(batch["job_id"],
                      "Enhanced - " + os.path.basename(item["out"]))
         except _pipeline.FfmpegCancelled:
@@ -5749,7 +5791,8 @@ class Api:
         settings = load_settings()
         opts = dict(options or {})
         # defaults from settings, overridable per render call
-        for key in ("caption_style", "ratio", "quality", "face_track",
+        for key in ("caption_style", "caption_position",
+                    "ratio", "quality", "face_track",
                     "reframe",
                     "remove_fillers", "remove_silences", "auto_censor",
                     "emojis", "highlight", "speaker_colors", "hook_overlay",
@@ -5760,6 +5803,10 @@ class Api:
                     "reels_layout", "end_card_text"):
             opts.setdefault(key, settings.get(key))
         opts.setdefault("caption_style", "bold-pop")
+        if not isinstance(opts.get("caption_position"), str) \
+                or opts["caption_position"] not in (
+                    "bottom", "middle", "top"):
+            opts["caption_position"] = "bottom"
         opts.setdefault("ratio", "9:16")
         opts.setdefault("quality", "1080p")
         # Unvalidated values flow into render filenames and the
@@ -5912,7 +5959,9 @@ class Api:
                     logo_path=opts.get("logo_path"),
                     quality_tier=opts.get("quality_tier",
                                           "maximum"),
-                    caption_params=opts.get("caption_params"))
+                    caption_params=opts.get("caption_params"),
+                    caption_position=opts.get("caption_position",
+                                              "bottom"))
 
     def _render_clips(self, job_id, indices, opts):
         job = JOBS[job_id]
@@ -6602,7 +6651,11 @@ class Api:
                       highlight=bool(highlight),
                       reels_layout=bool(ui_opts.get(
                           "reels_layout",
-                          settings.get("reels_layout", True))))
+                          settings.get("reels_layout", True))),
+                      caption_position=ui_opts.get(
+                          "caption_position",
+                          settings.get("caption_position",
+                                       "bottom")))
             # fontsdir included so the preview uses the same bundled
             # caption fonts as a real render (it silently fell back to
             # system fonts before, so previews could lie about fonts).

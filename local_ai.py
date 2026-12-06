@@ -1,9 +1,10 @@
 """Built-in AI - local LLM engine for Itraji Cliper.
 
-Runs a professional open-weights model (Qwen2.5-14B-Instruct, Q4_K_M
-GGUF) entirely on this machine through llama.cpp's llama-server.
-No key and no internet are needed once the one-time downloads
-(engine ~24 MB, model ~9 GB) have completed.
+Runs a professional open-weights model (Qwen3-14B, Q4_K_M GGUF;
+the previous Qwen2.5-14B-Instruct stays available as the "legacy"
+brain profile) entirely on this machine through llama.cpp's
+llama-server. No key and no internet are needed once the one-time
+downloads (engine ~24 MB, model ~9 GB) have completed.
 
 Downloads land in the app's data area (mirrors app.py's BASE_DIR
 resolution):  <data>/llama/  for the engine,  <data>/models/  for the
@@ -69,16 +70,16 @@ def _engine_urls():
 
 
 MODEL_FILE = (os.environ.get("ITRAJI_LOCAL_MODEL_FILE")
-              or "Qwen2.5-14B-Instruct-Q4_K_M.gguf")
+              or "Qwen_Qwen3-14B-Q4_K_M.gguf")
 MODEL_URL = (os.environ.get("ITRAJI_LOCAL_MODEL_URL")
              or "https://huggingface.co/bartowski/"
-                "Qwen2.5-14B-Instruct-GGUF/resolve/main/"
-                "Qwen2.5-14B-Instruct-Q4_K_M.gguf")
+                "Qwen_Qwen3-14B-GGUF/resolve/main/"
+                "Qwen_Qwen3-14B-Q4_K_M.gguf")
 # Exact byte size of the pinned model on Hugging Face (blobs API).
-MODEL_SIZE = 8988110976
+MODEL_SIZE = 9001753632
 # SHA-256 of the pinned model file (Hugging Face blobs API, LFS hash).
-MODEL_SHA256 = ("e47ad95dad6ff848b431053b375adb5d39321290ea2c638682577"
-                "dafca87c008")
+MODEL_SHA256 = ("915913e22399475dbe6c968ac014d9f1fbe08975e489279a"
+                "ede9d5c7b2c98eb6")
 _MODEL_OVERRIDDEN = bool(os.environ.get("ITRAJI_LOCAL_MODEL_URL")
                          or os.environ.get("ITRAJI_LOCAL_MODEL_FILE"))
 # Mirror of the same model file (same repo path on hf-mirror.com).
@@ -89,8 +90,8 @@ _MODEL_OVERRIDDEN = bool(os.environ.get("ITRAJI_LOCAL_MODEL_URL")
 # against MODEL_SHA256: the hash gate decides, never the host.
 _MODEL_MIRROR_URL = (os.environ.get("ITRAJI_LOCAL_MODEL_MIRROR_URL")
                      or "https://hf-mirror.com/bartowski/"
-                        "Qwen2.5-14B-Instruct-GGUF/resolve/main/"
-                        "Qwen2.5-14B-Instruct-Q4_K_M.gguf")
+                        "Qwen_Qwen3-14B-GGUF/resolve/main/"
+                        "Qwen_Qwen3-14B-Q4_K_M.gguf")
 
 
 def _model_urls():
@@ -134,12 +135,32 @@ _LIGHT_MODEL_MIRROR_URL = ("https://hf-mirror.com/bartowski/"
                            "Qwen2.5-3B-Instruct-GGUF/resolve/main/"
                            "Qwen2.5-3B-Instruct-Q4_K_M.gguf")
 
+# Previous full brain - Qwen2.5-14B-Instruct, kept as the
+# selectable "legacy" fallback profile with its original pins, so
+# a PC that already downloaded it can keep using it and anyone can
+# switch back if Qwen3 misbehaves on their machine.
+_Q25_MODEL_FILE = "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+_Q25_MODEL_SIZE = 8988110976
+_Q25_MODEL_SHA256 = ("e47ad95dad6ff848b431053b375adb5d39321290ea2c638682577"
+                     "dafca87c008")
+_Q25_MODEL_URL = ("https://huggingface.co/bartowski/"
+                  "Qwen2.5-14B-Instruct-GGUF/resolve/main/"
+                  "Qwen2.5-14B-Instruct-Q4_K_M.gguf")
+_Q25_MODEL_MIRROR_URL = ("https://hf-mirror.com/bartowski/"
+                         "Qwen2.5-14B-Instruct-GGUF/resolve/main/"
+                         "Qwen2.5-14B-Instruct-Q4_K_M.gguf")
+
 MODEL_PROFILES = {
     "full": {"key": "full",
-             "label": "Full brain - Qwen2.5-14B (best quality)",
-             "file": "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+             "label": "Full brain - Qwen3-14B (best quality)",
+             "file": "Qwen_Qwen3-14B-Q4_K_M.gguf",
              "size": MODEL_SIZE, "sha256": MODEL_SHA256,
              "url": MODEL_URL, "mirror": _MODEL_MIRROR_URL},
+    "legacy": {"key": "legacy",
+               "label": "Full brain - Qwen2.5-14B (previous)",
+               "file": _Q25_MODEL_FILE,
+               "size": _Q25_MODEL_SIZE, "sha256": _Q25_MODEL_SHA256,
+               "url": _Q25_MODEL_URL, "mirror": _Q25_MODEL_MIRROR_URL},
     "light": {"key": "light",
               "label": "Light brain - Qwen2.5-3B (for small PCs)",
               "file": _LIGHT_MODEL_FILE,
@@ -183,14 +204,16 @@ def total_ram_bytes():
 
 
 def brain_preference():
-    """The recorded brain preference: "auto" (default), "full" or
-    "light" (ai_config.json - the same store as the engine pref)."""
+    """The recorded brain preference: "auto" (default), "full",
+    "legacy" or "light" (ai_config.json - the same store as the
+    engine pref)."""
     return _ai_config().get("brain") or "auto"
 
 
 def set_brain_preference(pref):
     cfg = _ai_config()
-    cfg["brain"] = pref if pref in ("full", "light") else "auto"
+    cfg["brain"] = pref if pref in ("full", "legacy", "light") \
+        else "auto"
     _save_ai_config(cfg)
 
 
@@ -215,6 +238,11 @@ def active_profile():
         return MODEL_PROFILES["light"]
     if _profile_file_present(MODEL_PROFILES["full"]):
         return MODEL_PROFILES["full"]
+    if _profile_file_present(MODEL_PROFILES["legacy"]):
+        # An upgraded install whose Qwen2.5-14B is already on disk
+        # keeps using it under Auto - never a forced 9 GB
+        # re-download just because the default brain moved on.
+        return MODEL_PROFILES["legacy"]
     if _profile_file_present(MODEL_PROFILES["light"]):
         return MODEL_PROFILES["light"]
     return MODEL_PROFILES["full"]
@@ -1821,18 +1849,41 @@ def chat(messages, progress_cb=None):
             _chat_inflight -= 1
 
 
+def _is_qwen3():
+    """True when the active model is a Qwen3 build. Qwen3 is a
+    thinking model: left alone it spends the token budget on a
+    <think> monologue and can leak it into captions and moment
+    JSON, so its requests carry the template's no-think switch."""
+    return "qwen3" in (active_model_file() or "").lower()
+
+
+def _strip_think(text):
+    """Remove complete <think>...</think> blocks from a reply
+    (belt-and-braces for Qwen3 - the template switch should already
+    prevent them, but a leaked block must never reach a caption)."""
+    if not text or "<think>" not in text:
+        return text
+    return re.sub(r"<think>.*?</think>\s*", "", text,
+                  flags=re.S).strip()
+
+
 def _chat_once(messages, progress_cb=None):
     base = ensure_server(progress_cb)
     t0 = time.time()
     try:
+        payload = {"model": active_model_file(), "messages": messages,
+                   "temperature": 0.3, "max_tokens": 4096}
+        if _is_qwen3():
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         r = requests.post(
             base + "/v1/chat/completions",
-            json={"model": active_model_file(), "messages": messages,
-                  "temperature": 0.3, "max_tokens": 4096},
+            json=payload,
             timeout=(10, 1800))
         r.raise_for_status()
         data = r.json()
         reply = data["choices"][0]["message"]["content"]
+        if _is_qwen3():
+            reply = _strip_think(reply)
         _admin_log("ok", t0)
         return reply
     except requests.HTTPError as e:

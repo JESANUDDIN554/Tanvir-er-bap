@@ -4645,7 +4645,8 @@ def normalize_caption_params(params=None, style_name=None):
 def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
               res=(1080, 1920), emojis=False, highlight=False,
               speaker_colors=None, hook_overlay=True, cta_text=None,
-              safe_zone=False, caption_params=None, reels_layout=False):
+              safe_zone=False, caption_params=None, reels_layout=False,
+              caption_position="bottom"):
     """Write an ASS subtitle file for one clip window.
 
     res: (width, height) of the rendered clip - fonts and positions scale.
@@ -4667,6 +4668,12 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
         (top 14% kept clear) and captions ride at ~40-55% of frame
         height instead of the bottom. Supersedes the safe_zone
         margins when both are set; ignored on landscape/square.
+    caption_position: "bottom" (default) / "middle" / "top" - the
+        render-level caption placement (user rule 2026-12-06:
+        captions sit at the bottom by default). It governs the
+        legacy named-style path and supersedes the reels_layout
+        mid-frame caption band; Caption Studio params keep their
+        own position (the eff branch below).
     """
     if not STYLES:
         raise RuntimeError(_LOCKED_MSG)
@@ -4723,6 +4730,19 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
     else:
         cap_margin_v = int((360 if safe_zone else 240) * sy)
         hook_margin_v = int((230 if safe_zone else 150) * sy)
+    # Caption position for the legacy named-style path (see the
+    # docstring): "bottom" always uses the classic bottom margin -
+    # never the reels mid-frame lift - "middle" centres the block,
+    # "top" tucks it under the hook zone.
+    cap_pos = caption_position if caption_position in (
+        "bottom", "middle", "top") else "bottom"
+    if cap_pos == "middle":
+        pos_align, pos_margin_v = 5, 0
+    elif cap_pos == "top":
+        pos_align, pos_margin_v = 8, int(150 * sy)
+    else:
+        pos_align = 2
+        pos_margin_v = int((360 if safe_zone else 240) * sy)
     win = [w for w in words if w["end"] > start_s and w["start"] < end_s]
     win.sort(key=lambda w: w["start"])
 
@@ -4926,9 +4946,16 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
                          + 56) * sx
                 cx = W / 2.0
                 x0, x1 = cx - est_w / 2, cx + est_w / 2
-                if reels:
-                    # caption box follows the mid-frame captions
-                    y1 = H - cap_margin_v - int(6 * sy)
+                if cap_pos == "middle":
+                    # caption box follows the centred captions
+                    y1 = int(H / 2 + 54 * sy)
+                    y0 = y1 - int(108 * sy)
+                elif cap_pos == "top":
+                    y0 = int(170 * sy)
+                    y1 = y0 + int(108 * sy)
+                elif reels:
+                    # caption box follows the bottom captions
+                    y1 = H - pos_margin_v - int(6 * sy)
                     y0 = y1 - int(108 * sy)
                 else:
                     y0, y1 = int(1592 * sy), int(1700 * sy)
@@ -4953,7 +4980,7 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
             f"Style: Caption,Arial,{cap_font},{st['primary']},"
             f"{st['secondary']},{st['outline']},&H99000000,{st['bold']},"
             f"0,0,0,100,100,0,0,{border_style},{outline_w},{shadow_w},"
-            f"2,40,40,{cap_margin_v},1")
+            f"{pos_align},40,40,{pos_margin_v},1")
         box_style_line = (
             "Style: Box,Arial,10,&HCC000000,&HCC000000,&H00000000,"
             "&H00000000,1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1")
@@ -5973,6 +6000,23 @@ def probe_video(video_path):
     h = int(m.group(2)) if m else 720
     fps = float(f.group(1)) if f else 30.0
     return w, h, fps
+
+
+def verify_decode(video_path, timeout=900):
+    """Full decode pass (ffmpeg decoding to null, -xerror). True
+    only when the whole file decodes without an error - the gate an
+    enhanced render must pass before it may replace its original
+    (app.py's enhance batch, user rule 2026-12-06). Any failure -
+    missing ffmpeg, timeout, decode error - returns False."""
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-v", "error", "-xerror", "-i", video_path,
+             "-f", "null", "-"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=timeout)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001 - unverified means False
+        return False
 
 
 def _even(n):
@@ -7091,7 +7135,8 @@ def render_clip(video_path, moment, words, style_name, out_path,
                 caption_params=None, emphasis_zoom=False,
                 emphasis_level="gentle", broll=False,
                 audio_polish=False, denoise_audio=False,
-                end_card_text=None, reels_layout=False):
+                end_card_text=None, reels_layout=False,
+                caption_position="bottom"):
     """Cut + reframe + burned captions + hook. Returns out_path.
 
     face_track=True -> per-frame face-following crop (OpenCV pipe).
@@ -7124,6 +7169,10 @@ def render_clip(video_path, moment, words, style_name, out_path,
     reels_layout -> Huge Update "Safe zones (Reels)": forwarded to
         build_ass (hook upper-middle, captions at ~40-55% height on
         portrait output).
+    caption_position -> "bottom" (default) / "middle" / "top":
+        forwarded to build_ass; the render-level caption placement.
+        "bottom" is the user's standing default (2026-12-06) and
+        supersedes the reels_layout mid-frame caption band.
     For the 16:9 / 1:1 aspect exports the crop is centred on the
     sampled face position (smart crop - never a blurred pad); 9:16
     keeps its historical centre/tracked behaviour.
@@ -7246,7 +7295,8 @@ def render_clip(video_path, moment, words, style_name, out_path,
               speaker_colors=speaker_colors, hook_overlay=hook_overlay,
               cta_text=cta_text, safe_zone=safe_zone,
               caption_params=caption_params,
-              reels_layout=reels_layout)
+              reels_layout=reels_layout,
+              caption_position=caption_position)
     # Face-aware crop placement for the landscape/square exports
     # (sampled once per render; None -> centre crop as before).
     face_center = None
