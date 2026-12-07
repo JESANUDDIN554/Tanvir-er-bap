@@ -496,6 +496,11 @@ DEFAULT_SETTINGS = {
     "caption_style": "bold-pop",
     "caption_position": "bottom",  # bottom/middle/top (user rule
                                    # 2026-12-06: bottom by default)
+    "vision_check": True,          # Stage 2: the Vision Brain
+                                   # (Qwen3-VL, optional component)
+                                   # looks at finalist frames and
+                                   # re-ranks them; silently skipped
+                                   # when its files are not installed
     "custom_styles": [],           # [{name, primary, secondary, outline, bold}]
     "ratio": "9:16",
     "quality": "1080p",
@@ -2603,7 +2608,8 @@ class Api:
             job["progress"] = 40
             moments = detect_moments_offline(
                 job["words"], clip_min, clip_max, max_clips=max_clips,
-                category=category, audio_profile=audio_profile)
+                category=category, audio_profile=audio_profile,
+                video_path=job.get("video_path"))
             if not moments:
                 raise RuntimeError("no_moments")
             if clip_min >= 300:
@@ -2694,7 +2700,10 @@ class Api:
             moments = detect_moments_local(
                 job["words"], clip_min, clip_max,
                 max_clips=max_clips, progress_cb=_job_progress(job_id),
-                category=category, audio_profile=audio_profile)
+                category=category, audio_profile=audio_profile,
+                video_path=job.get("video_path"),
+                vision_check=bool(load_settings().get(
+                    "vision_check", True)))
             if not moments:
                 raise RuntimeError("no_moments")
             if clip_min >= 300:

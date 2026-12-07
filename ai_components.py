@@ -119,7 +119,20 @@ def _manifest():
         "size": SPEECH_MODEL_BIN_SIZE,
         "files": {},
     }
-    return [brain, runtime, runtime_gpu, speech]
+    vision = {
+        "id": "vision",
+        "name": "Vision Brain - Qwen3-VL",
+        "detail": "Optional add-on: looks at the finalist moments' "
+                  "frames and re-ranks them - the AI's eyes",
+        "version": local_ai.VISION_VERSION,
+        "size": local_ai.VISION_PROFILE["size"]
+                + local_ai.VISION_PROFILE["mmproj_size"],
+        "sha256": local_ai.VISION_PROFILE["sha256"],
+        "urls": [local_ai.VISION_PROFILE["url"],
+                 local_ai.VISION_PROFILE["mirror"]],
+        "optional": True,
+    }
+    return [brain, runtime, runtime_gpu, speech, vision]
 
 
 MANIFEST = _manifest()
@@ -333,6 +346,8 @@ def _download_component():
         return None, False
     stage = st.get("stage") or ""
     verifying = stage.startswith("Checking")
+    if "Vision" in stage:
+        return "vision", verifying
     if "GPU" in stage or "CUDA" in stage:
         return "runtime_gpu", verifying
     if "engine" in stage.lower():
@@ -368,6 +383,7 @@ def _base_comp(entry):
     return {"id": entry["id"], "name": entry["name"],
             "detail": entry["detail"], "version": entry["version"],
             "size": entry["size"], "applicable": True,
+            "optional": bool(entry.get("optional")),
             "status": "missing", "healthy": False,
             "installed_version": None, "installed_size": 0,
             "note": ""}
@@ -516,6 +532,42 @@ def _speech_comp(entry, dl_id, dl_verifying):
     return c
 
 
+def _vision_comp(entry, dl_id, dl_verifying):
+    """The OPTIONAL Vision Brain (model + mmproj as one component).
+    Missing is a normal state, never an install failure: detection
+    simply ranks without it."""
+    c = _base_comp(entry)
+    mp = local_ai.vision_model_path()
+    pp = local_ai.vision_mmproj_path()
+    c["path"] = mp or os.path.join(
+        local_ai.model_download_dir(), local_ai.VISION_PROFILE["file"])
+    if dl_id == "vision":
+        c["status"] = "verifying" if dl_verifying else "downloading"
+        return c
+    if mp and pp:
+        c["installed_size"] = (os.path.getsize(mp)
+                               + os.path.getsize(pp))
+        if _marked("vision"):
+            c["status"] = "corrupt"
+            c["note"] = ("a Vision Brain file failed its SHA-256 "
+                         "check - download it again to repair it")
+        else:
+            c["status"] = "installed"
+            c["healthy"] = True
+            c["installed_version"] = _installed_version(
+                "vision", entry["version"])
+    elif mp or pp:
+        missing = "projector" if mp else "model"
+        c["note"] = ("partially downloaded - the %s file is missing; "
+                     "download again to complete it" % missing)
+    else:
+        c["note"] = ("optional - download it and the AI will look at "
+                     "the finalists' frames before ranking them")
+    _apply_record_version(c, entry)
+    _apply_update_flag(c, entry)
+    return c
+
+
 def components(hw=None):
     hw = hw or hardware_info()
     dl_id, dl_verifying = _download_component()
@@ -529,6 +581,8 @@ def components(hw=None):
             out.append(_gpu_comp(e, dl_id, dl_verifying, hw))
         elif e["id"] == "speech":
             out.append(_speech_comp(e, dl_id, dl_verifying))
+        elif e["id"] == "vision":
+            out.append(_vision_comp(e, dl_id, dl_verifying))
     return out
 
 
@@ -544,7 +598,8 @@ _HEALTH_TTL = 30.0
 
 def _disk_needed(comps):
     return sum(c["size"] for c in comps
-               if c["applicable"] and not c["healthy"])
+               if c["applicable"] and not c["healthy"]
+               and not c.get("optional"))
 
 
 def ai_health(force=False):
@@ -557,7 +612,7 @@ def ai_health(force=False):
     comps = components(hw)
     issues = []
     for c in comps:
-        if not c["applicable"] or c["healthy"]:
+        if not c["applicable"] or c["healthy"] or c.get("optional"):
             continue
         if c["status"] == "downloading" or c["status"] == "verifying":
             continue
@@ -691,6 +746,24 @@ def _verify_speech():
                    "cut short" % size)
 
 
+def _verify_vision():
+    mp = local_ai.vision_model_path()
+    pp = local_ai.vision_mmproj_path()
+    if not mp and not pp:
+        return True, "optional Vision Brain not installed - skipped"
+    if not mp or not pp:
+        return False, "the Vision Brain is only partially installed"
+    if local_ai._VISION_OVERRIDDEN:
+        return True, ("custom vision source: size check passed "
+                      "(no pinned checksum for a custom source)")
+    if local_ai._sha256_file(mp) != local_ai.VISION_PROFILE["sha256"]:
+        return False, "the vision model failed its SHA-256 check"
+    if local_ai._sha256_file(pp) != \
+            local_ai.VISION_PROFILE["mmproj_sha256"]:
+        return False, "the vision projector failed its SHA-256 check"
+    return True, "SHA-256 matches the pinned Vision Brain checksums"
+
+
 def _verify_worker():
     results = {}
     try:
@@ -715,6 +788,12 @@ def _verify_worker():
         ok, detail = _verify_speech()
         results["speech"] = {"ok": ok, "detail": detail}
         _mark("speech", bad=not ok and bool(_speech_model_bin()))
+        _set_verify(current="vision")
+        ok, detail = _verify_vision()
+        results["vision"] = {"ok": ok, "detail": detail}
+        _mark("vision", bad=not ok and bool(
+            local_ai.vision_model_path()
+            or local_ai.vision_mmproj_path()))
         _set_verify(active=False, done=True, error=None, current="",
                     results=results, at=time.time())
     except Exception as e:  # noqa: BLE001 - surfaced, never silent
@@ -1037,6 +1116,16 @@ def _update_worker(component_id, entry):
                 ok, err = True, None
             except Exception as e:  # noqa: BLE001
                 ok, err = False, str(e)[:300]
+        elif component_id == "vision":
+            # Optional add-on: its files are separate from the text
+            # brain's, so the download never disturbs a running
+            # server; both files land through the pinned download
+            # gate in local_ai.ensure_vision_files.
+            try:
+                local_ai.ensure_vision_files()
+                ok, err = True, None
+            except Exception as e:  # noqa: BLE001
+                ok, err = False, str(e)[:300]
         else:
             ok, err = False, "unknown component"
         if ok:
@@ -1131,6 +1220,12 @@ def _wipe_corrupt():
     if _marked("speech"):
         _wipe_speech()
         _mark("speech", bad=False)
+    if _marked("vision"):
+        for _f in (local_ai.VISION_PROFILE["file"],
+                   local_ai.VISION_PROFILE["mmproj_file"]):
+            for _d in local_ai._gguf_dirs():
+                local_ai._remove_quietly(os.path.join(_d, _f))
+        _mark("vision", bad=False)
 
 
 def _wipe_all():
@@ -1272,17 +1367,24 @@ def manager_state():
     hw = hardware_info()
     comps = components(hw)
     dl = local_ai.download_state()
-    total = sum(c["size"] for c in comps if c["applicable"])
+    # Optional components (the Vision Brain) never count toward
+    # the install totals or the all-healthy verdict: skipping one
+    # must not make a complete install look incomplete.
+    total = sum(c["size"] for c in comps
+                if c["applicable"] and not c.get("optional"))
     done_b = sum(c["size"] for c in comps
-                 if c["applicable"] and c["healthy"])
+                 if c["applicable"] and c["healthy"]
+                 and not c.get("optional"))
     dl_id, _v = _download_component()
     if dl.get("active") and dl_id:
         for c in comps:
-            if c["id"] == dl_id and not c["healthy"]:
+            if c["id"] == dl_id and not c["healthy"] \
+                    and not c.get("optional"):
                 done_b += dl.get("downloaded") or 0
                 break
     overall_pct = int(done_b / total * 100) if total else 100
-    all_ok = all(c["healthy"] for c in comps if c["applicable"])
+    all_ok = all(c["healthy"] for c in comps
+                 if c["applicable"] and not c.get("optional"))
     diag = diagnostic_state()
     op = install_state()
     # A completed diagnostic is the strongest evidence there is:

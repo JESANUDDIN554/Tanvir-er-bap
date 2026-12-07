@@ -1851,7 +1851,8 @@ def _parse_local_moments(data, clip_max_s, clip_min_s=0.0,
 
 def detect_moments_local(words, clip_min_s, clip_max_s,
                          max_clips=8, progress_cb=None,
-                         category="general", audio_profile=None):
+                         category="general", audio_profile=None,
+                         video_path=None, vision_check=True):
     """Find viral moments with the built-in local AI.
 
     Mirrors detect_moments() inputs and output shape, but the model
@@ -1862,6 +1863,12 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     A content category appends its focus line to the prompt; the
     Phase-1 subscores attached afterwards stay signal-derived (the
     model's own virality/hook/reason are untouched).
+
+    When video_path is given, two "eyes" passes join the ranking
+    (both fail-silent - see their sections): Stage 1 visual signals
+    score every candidate from the picture itself, and Stage 2 (the
+    optional Vision Brain, gated by vision_check) looks at the
+    over-fetched finalists' frames and re-ranks them.
     """
     import local_ai
     category, _cat = category_info(category)
@@ -1915,19 +1922,38 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             data, clip_max_s, clip_min_s,
             span_lo=span[0], span_hi=span[1]))
 
+    # Stage 1 visual signals: score EVERY candidate from the
+    # picture itself before ranking (fail-silent - no video or a
+    # failed pass leaves the words-only ranking untouched).
+    if video_path:
+        if progress_cb:
+            progress_cb(93, "Checking the picture "
+                            "(visual signals)")
+        _attach_visual_scores(moments, video_path, audio_profile)
+
     # merge: best first, drop moments overlapping a picked one by
     # >30% of the shorter clip (same rule as the offline detector).
     # Huge Update: for Bodycam projects the incident-type boost joins
     # this ranking (stored virality stays the model's own number).
+    # Stage 1: ranking uses combined_score (words + picture) when
+    # the visual pass measured the moment, else plain virality.
     if category == "bodycam":
         for m in moments:
             ww = [w for w in words
                   if w["end"] > m["start"] and w["start"] < m["end"]]
             m["_tboost"] = classify_incident_type(ww)["boost"]
-        moments.sort(key=lambda m: m["virality"] + m.get("_tboost", 0),
-                     reverse=True)
+        moments.sort(key=lambda m: m.get("combined_score",
+                                         m["virality"])
+                     + m.get("_tboost", 0), reverse=True)
     else:
-        moments.sort(key=lambda m: m["virality"], reverse=True)
+        moments.sort(key=lambda m: m.get("combined_score",
+                                         m["virality"]), reverse=True)
+    # Stage 2 over-fetch: when the Vision Brain will re-rank, keep
+    # up to 3x the requested count as finalists; the vision pass
+    # below cuts the list back to max_clips after looking at them.
+    vision_on = bool(vision_check and video_path
+                     and local_ai.vision_ready())
+    pick_limit = max_clips * 3 if vision_on else max_clips
     picked = []
     for m in moments:
         s, e = m["start"], m["end"]
@@ -1939,10 +1965,22 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
                 break
         if not overlap:
             picked.append(m)
-        if len(picked) >= max_clips:
+        if len(picked) >= pick_limit:
             break
     for m in picked:
         m.pop("_tboost", None)
+    # Stage 2: the Vision Brain looks at the finalists' frames and
+    # re-ranks them (fail-silent - its verdicts only ever ADD
+    # fields; a failed pass leaves the Stage-1 order in place).
+    if vision_on and picked:
+        _vision_pass(picked, video_path, progress_cb)
+        if any("final_score" in m for m in picked):
+            picked.sort(
+                key=lambda m: m.get(
+                    "final_score",
+                    m.get("combined_score", m["virality"])),
+                reverse=True)
+            picked = picked[:max_clips]
     # Explanation chips measured from each moment's own transcript
     # window - they accompany the model's scores and reason (which
     # stay the model's), they never replace or invent them.
@@ -2283,6 +2321,7 @@ def audio_energy_profile(video_path, bucket_s=1.0):
     first element... (kept simple: returns (buckets, median_db)).
     Any failure (no audio stream, ffmpeg error) returns None - the
     scorers then simply drop their audio terms."""
+    import math
     try:
         import numpy as np
     except ImportError:
@@ -2346,12 +2385,397 @@ def _window_audio_level(profile, start, end):
     sel = [b for b in buckets if end > b["t"] >= start - 1.0]
     if not sel:
         return None
+    import math
     import numpy as np
     lin = [10 ** (b["mean_db"] / 20.0) for b in sel]
     mean_db = 20 * math.log10(max(float(np.mean(lin)), 1e-6))
     peak_db = max(b["peak_db"] for b in sel)
     arousal = max(0.0, min(100.0, (mean_db - median_db) / 14.0 * 100.0))
     return mean_db, peak_db, arousal
+
+
+# ---------------------------------------------------------------------------
+# Stage 1 visual signals: what the PICTURE is doing (no model needed)
+# ---------------------------------------------------------------------------
+# The text brains rank moments by words alone - they cannot tell a
+# foot chase from a man reading paperwork. This pass measures the
+# picture itself, once per video, as a per-second timeline:
+#   motion  - mean frame-to-frame change (tiny 160x90 gray frames
+#             streamed through ffmpeg at 2 fps; the diff IS the
+#             motion signal, and a diff spike is a scene cut)
+#   cuts    - scene changes per second (diff above _VISUAL_CUT_DIFF)
+#   loud    - the audio energy profile's per-second levels (the
+#             same buckets the subscores already use)
+#   face    - sparse YuNet samples (every 3 s): is a face on
+#             screen, and how much of the frame does it fill?
+# Every candidate window then gets a 0-100 visual_score from the
+# timeline slice it covers, blended with the model's virality into
+# combined_score, which is what detection ranks by. The model's
+# own virality field is never touched.
+#
+# HARD RULES: the whole pass is fail-silent (any error -> moments
+# keep their words-only scores and detection proceeds exactly as
+# before) and bounded (sparse sampling, fixed tiny frames, results
+# cached per file signature so a re-detect never recomputes).
+
+_VISUAL_CUT_DIFF = 0.30
+_VISUAL_FACE_EVERY_S = 3.0
+_visual_profile_cache = {}
+_visual_profile_lock = threading.Lock()
+
+
+def _visual_cache_key(video_path):
+    try:
+        st = os.stat(video_path)
+        return (os.path.abspath(video_path), st.st_size,
+                int(st.st_mtime))
+    except OSError:
+        return None
+
+
+def _motion_timeline(video_path, duration):
+    """(per-second mean motion 0..1, per-second cut counts) from a
+    single streamed ffmpeg pass, or (None, None)."""
+    import math
+    try:
+        import numpy as np
+    except ImportError:
+        return None, None
+    fps = 2 if duration <= 4 * 3600 else 1
+    fw, fh = 160, 90
+    frame_bytes = fw * fh
+    cmd = ["ffmpeg", "-v", "error", "-i", str(video_path), "-an",
+           "-vf", (f"fps={fps},scale={fw}:{fh}:"
+                   "force_original_aspect_ratio=increase,"
+                   f"crop={fw}:{fh},format=gray"),
+           "-f", "rawvideo", "-"]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+    except OSError:
+        return None, None
+    diffs = []
+    try:
+        prev = None
+        while True:
+            raw = proc.stdout.read(frame_bytes)
+            if not raw or len(raw) < frame_bytes:
+                break
+            fr = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
+            if prev is not None:
+                diffs.append(float(np.mean(np.abs(fr - prev))) / 255.0)
+            prev = fr
+    except Exception:  # noqa: BLE001 - best-effort pass
+        diffs = []
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(timeout=30)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+    if len(diffs) < fps:
+        return None, None
+    n_sec = int(math.ceil(len(diffs) / fps))
+    motion = [0.0] * n_sec
+    cuts = [0] * n_sec
+    for i, d in enumerate(diffs):
+        s = i // fps
+        motion[s] += d
+        if d > _VISUAL_CUT_DIFF:
+            cuts[s] += 1
+    per = float(fps)
+    motion = [round(m / per, 4) for m in motion]
+    return motion, cuts
+
+
+def _face_timeline(video_path, duration):
+    """Sparse face samples: (times, present 0/1, max face area
+    fraction) every _VISUAL_FACE_EVERY_S seconds, or None when no
+    face backend is available."""
+    try:
+        import cv2
+        import facetrack
+    except Exception:  # noqa: BLE001 - cv2/facetrack unavailable
+        return None
+    tracker = facetrack.FaceTracker()
+    if tracker.backend == "none":
+        return None
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    ts, ps, ars = [], [], []
+    try:
+        t = _VISUAL_FACE_EVERY_S / 2.0
+        while t < duration:
+            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                h, w = frame.shape[:2]
+                if w > 480:
+                    frame = cv2.resize(
+                        frame, (480, max(1, int(h * 480 / w))))
+                faces = tracker.detect_faces(frame)
+                if faces:
+                    area = max(a for _cx, a in faces) / float(
+                        frame.shape[0] * frame.shape[1])
+                    ts.append(round(t, 1))
+                    ps.append(1)
+                    ars.append(round(min(area, 1.0), 4))
+                else:
+                    ts.append(round(t, 1))
+                    ps.append(0)
+                    ars.append(0.0)
+            t += _VISUAL_FACE_EVERY_S
+    except Exception:  # noqa: BLE001 - best-effort pass
+        pass
+    finally:
+        cap.release()
+    if not ts:
+        return None
+    return {"t": ts, "present": ps, "area": ars}
+
+
+def _build_visual_profile(video_path, audio_profile=None):
+    duration = probe_duration(video_path) or 0.0
+    if not duration:
+        return None
+    motion, cuts = _motion_timeline(video_path, duration)
+    audio = audio_profile
+    if audio is None:
+        audio = audio_energy_profile(video_path, bucket_s=1.0)
+    faces = _face_timeline(video_path, duration)
+    if motion is None and audio is None and faces is None:
+        return None
+    prof = {"duration": round(duration, 2), "motion": motion,
+            "cuts": cuts, "audio": audio, "face": faces,
+            "motion_p95": 0.0}
+    if motion:
+        srt = sorted(motion)
+        prof["motion_p95"] = srt[min(len(srt) - 1,
+                                     int(0.95 * len(srt)))]
+    return prof
+
+
+def visual_profile(video_path, audio_profile=None):
+    """The video's Stage-1 visual timeline (see the section
+    comment), cached per (path, size, mtime); None when every pass
+    failed. Never raises."""
+    try:
+        if not video_path or not os.path.isfile(video_path):
+            return None
+        key = _visual_cache_key(video_path)
+        if key is not None:
+            with _visual_profile_lock:
+                hit = _visual_profile_cache.get(key)
+            if hit is not None:
+                return hit
+        prof = _build_visual_profile(video_path, audio_profile)
+        if prof is not None and key is not None:
+            with _visual_profile_lock:
+                _visual_profile_cache[key] = prof
+                while len(_visual_profile_cache) > 4:
+                    _visual_profile_cache.pop(
+                        next(iter(_visual_profile_cache)))
+        return prof
+    except Exception:  # noqa: BLE001 - fail-silent by design
+        return None
+
+
+def visual_window_score(profile, start, end):
+    """(visual_score 0-100, components dict) for one window from a
+    visual_profile, or (None, {}) when nothing could be measured.
+    Components are normalised against the video itself (motion by
+    its own 95th percentile, loudness as arousal above its own
+    median), so a quiet video's one loud moment still scores."""
+    import math
+    if not profile:
+        return None, {}
+    dur = max(end - start, 0.1)
+    comps = {}
+    motion = profile.get("motion")
+    if motion:
+        lo = max(0, int(start))
+        hi = min(len(motion), int(math.ceil(end)))
+        seg = motion[lo:hi]
+        if seg:
+            ref = profile.get("motion_p95") or 0.0
+            raw = sum(seg) / len(seg)
+            comps["motion"] = (max(0.0, min(100.0, raw / ref * 100.0))
+                               if ref > 0.005 else 0.0)
+    cuts = profile.get("cuts")
+    if cuts:
+        lo = max(0, int(start))
+        hi = min(len(cuts), int(math.ceil(end)))
+        seg = cuts[lo:hi]
+        if seg:
+            per_min = sum(seg) / dur * 60.0
+            comps["cuts"] = min(100.0, per_min * 5.0)
+    if profile.get("audio"):
+        lvl = _window_audio_level(profile["audio"], start, end)
+        if lvl is not None:
+            comps["loudness"] = float(lvl[2])
+    face = profile.get("face")
+    if face:
+        sel = [(p, a) for t, p, a in zip(face["t"], face["present"],
+                                         face["area"])
+               if end > t >= start]
+        if sel:
+            presence = sum(p for p, _a in sel) / len(sel)
+            areas = [a for p, a in sel if p]
+            size = (sum(areas) / len(areas)) if areas else 0.0
+            comps["face"] = (0.55 * presence * 100.0
+                             + 0.45 * min(100.0, size * 350.0))
+    weights = {"motion": 0.35, "loudness": 0.25, "face": 0.25,
+               "cuts": 0.15}
+    avail = [k for k in weights if k in comps]
+    if not avail:
+        return None, {}
+    score = (sum(weights[k] * comps[k] for k in avail)
+             / sum(weights[k] for k in avail))
+    return int(round(score)), {k: int(round(v))
+                               for k, v in comps.items()}
+
+
+def _attach_visual_scores(moments, video_path, audio_profile=None):
+    """Stage 1: attach visual_score / visual / combined_score to
+    every candidate moment. Fail-silent: on any problem the
+    moments are left exactly as they were (words-only ranking)."""
+    try:
+        if not moments or not video_path:
+            return
+        prof = visual_profile(video_path, audio_profile)
+        if not prof:
+            return
+        for m in moments:
+            vs, comps = visual_window_score(prof, m["start"],
+                                            m["end"])
+            if vs is None:
+                continue
+            m["visual_score"] = vs
+            m["visual"] = comps
+            m["combined_score"] = int(round(
+                0.70 * m["virality"] + 0.30 * vs))
+    except Exception:  # noqa: BLE001 - fail-silent by design
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: the Vision Brain looks at the finalists (Qwen3-VL)
+# ---------------------------------------------------------------------------
+# After the text brain + Stage-1 signals rank the candidates, the
+# over-fetched finalists are shown to the vision model: 4 frames
+# per moment, one strict-JSON verdict per moment. Vision can
+# demote a moment that reads strong but looks dead (a black
+# screen, an empty room, a frozen frame) and promote one that
+# looks as dramatic as it sounds. Fail-silent throughout: any
+# failure leaves the Stage-1 ranking untouched.
+
+_VISION_FRAME_FRACS = (0.15, 0.38, 0.62, 0.85)
+
+_VISION_PROMPT = (
+    "You are the vision checker for a short-form video editor. "
+    "The {n} images are frames sampled in order across ONE "
+    "candidate moment of a police bodycam video (title: "
+    "\"{title}\"). Judge ONLY what is visible: action and "
+    "movement between the frames, people in real scenes, "
+    "confrontation or drama. Score visual_strength from 0 to "
+    "100: 90+ is unmissable action, 50 is ordinary on-camera "
+    "activity, under 25 is near-dead picture. A moment whose "
+    "frames are identical or near-identical is frozen, however "
+    "bright or sharp: title cards, mugshots, text screens, "
+    "channel outros and adverts, and a person sitting still "
+    "(for example looking at a phone indoors) are NOT bodycam "
+    "action and score under 30. Sharpness alone never raises a "
+    "score - it only caps it when the picture is unusable. "
+    "best_frame_index is the 0-based index of the single most "
+    "dramatic frame. Reply with ONLY this JSON object, nothing "
+    "else: "
+    "{{\"visual_strength\": 0, \"best_frame_index\": 0, "
+    "\"reason\": \"at most 12 words\"}}")
+
+
+def sample_frame_jpegs(video_path, start, end, count=4, width=640):
+    """[(t_seconds, base64 JPEG)] sampled inside [start, end] via
+    ffmpeg; [] on any failure."""
+    import base64
+    if count == 4:
+        fracs = _VISION_FRAME_FRACS
+    else:
+        fracs = tuple((i + 1) / (count + 1) for i in range(count))
+    out = []
+    for f in fracs:
+        t = start + f * (end - start)
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", f"{t:.2f}",
+                 "-i", str(video_path), "-frames:v", "1",
+                 "-vf", f"scale='min({width},iw)':-2",
+                 "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=30)
+            if r.returncode == 0 and r.stdout:
+                out.append((t, base64.b64encode(
+                    r.stdout).decode("ascii")))
+        except Exception:  # noqa: BLE001 - a missing frame is fine
+            continue
+    return out
+
+
+def _vision_pass(moments, video_path, progress_cb=None):
+    """Run the Vision Brain over the finalist moments in place:
+    attaches vision_score / vision / vision_best_frame_t /
+    final_score where the model answered. Never raises; two
+    consecutive failures end the pass early (a dead server would
+    only repeat itself)."""
+    try:
+        import local_ai
+    except Exception:  # noqa: BLE001
+        return
+    if not moments or not video_path or not local_ai.vision_ready():
+        return
+    was_text = local_ai.vision_pass_begin()
+    fails = 0
+    try:
+        for i, m in enumerate(moments):
+            if progress_cb:
+                progress_cb(96, f"Vision Brain checking finalist "
+                                f"{i + 1}/{len(moments)}")
+            try:
+                frames = sample_frame_jpegs(video_path, m["start"],
+                                            m["end"], count=4)
+                if not frames:
+                    continue
+                prompt = _VISION_PROMPT.format(
+                    n=len(frames), title=str(m.get("title", ""))[:60])
+                reply = local_ai.vision_chat(
+                    [b for _t, b in frames], prompt)
+                data = local_ai.extract_json(reply)
+                vs = max(0, min(100, int(float(
+                    data.get("visual_strength", 50)))))
+                bf = int(data.get("best_frame_index", 0))
+                bf = max(0, min(len(frames) - 1, bf))
+                m["vision_score"] = vs
+                m["vision"] = {
+                    "strength": vs,
+                    "reason": str(data.get("reason", ""))[:120],
+                    "best_frame_index": bf,
+                }
+                m["vision_best_frame_t"] = round(frames[bf][0], 2)
+                base = m.get("combined_score", m["virality"])
+                m["final_score"] = int(round(0.60 * base + 0.40 * vs))
+                fails = 0
+            except Exception:  # noqa: BLE001 - per-moment best effort
+                fails += 1
+                if fails >= 2:
+                    break
+    finally:
+        local_ai.vision_pass_end(was_text)
 
 
 _STORY_MARKERS = {
@@ -2759,7 +3183,8 @@ def _extract_title_hook(win_words):
 
 
 def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
-                           category="general", audio_profile=None):
+                           category="general", audio_profile=None,
+                           video_path=None):
     """Heuristic moment detection from the local transcript. No model needed.
 
     Returns list of {start, end, title, hook, virality, hook_score,
@@ -2848,8 +3273,28 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             scored.append((virality, s, e, win_words, hook_s, flow_s,
                            value_s, parts, sigs, tboost))
 
+    # Stage 1 visual signals join the offline ranking the same way
+    # they join the built-in AI's (fail-silent): each candidate's
+    # combined score blends its heuristic virality with what the
+    # picture is doing in its window.
+    vis_map = {}
+    if video_path:
+        try:
+            prof = visual_profile(video_path, audio_profile)
+            if prof:
+                for item in scored:
+                    vs, comps = visual_window_score(prof, item[1],
+                                                    item[2])
+                    if vs is not None:
+                        vis_map[(item[1], item[2])] = (
+                            vs, comps, int(round(0.70 * item[0]
+                                                 + 0.30 * vs)))
+        except Exception:  # noqa: BLE001 - fail-silent by design
+            vis_map = {}
+
     # non-max suppression: keep best-first, drop heavy overlaps
-    scored.sort(key=lambda x: x[0] + x[-1], reverse=True)
+    scored.sort(key=lambda x: vis_map.get(
+        (x[1], x[2]), (None, None, x[0]))[2] + x[-1], reverse=True)
     picked = []
     for item in scored:
         _, s, e, *_rest = item
@@ -2881,6 +3326,11 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             "signals": sigs,
             "offline": True,
         })
+        _vis = vis_map.get((s, e))
+        if _vis is not None:
+            moments[-1]["visual_score"] = _vis[0]
+            moments[-1]["visual"] = _vis[1]
+            moments[-1]["combined_score"] = _vis[2]
     # Phase-1 subscores over the picked moments in time order (the
     # novelty chain runs across the moments the user actually gets).
     prev_content = set()

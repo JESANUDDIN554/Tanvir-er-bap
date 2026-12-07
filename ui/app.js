@@ -1348,6 +1348,28 @@ function platformTag(m) {
   if (!p || !p.name) return "";
   return `<span class="platform-tag" title="${escapeHtml(p.why || "")}">📱 ${escapeHtml(p.name)}</span>`;
 }
+/* Stage 1 + 2 "eyes": the visual-signals score (measured from the
+   picture: motion, faces, loudness, cuts) and the Vision Brain's
+   verdict (it looked at real frames), in the moment detail when
+   the detection passes attached them. */
+function visualLine(m) {
+  let out = "";
+  if (m && typeof m.visual_score === "number") {
+    const v = m.visual || {};
+    const parts = [];
+    if (typeof v.motion === "number") parts.push("motion " + v.motion);
+    if (typeof v.face === "number") parts.push("face " + v.face);
+    if (typeof v.loudness === "number") parts.push("loud " + v.loudness);
+    if (typeof v.cuts === "number") parts.push("cuts " + v.cuts);
+    out += `<div class="moment-visual" title="Measured from the picture itself: frame motion, faces on screen, loudness and scene cuts">👁 Visual <b>${m.visual_score}</b>` +
+      (parts.length ? ` <span class="hint">${parts.join(" · ")}</span>` : "") + `</div>`;
+  }
+  if (m && m.vision && typeof m.vision.strength === "number") {
+    out += `<div class="moment-visual" title="The Vision Brain (Qwen3-VL) looked at frames from this moment and judged what is visible">🧠 Vision <b>${m.vision.strength}</b>` +
+      (m.vision.reason ? ` <span class="hint">${escapeHtml(m.vision.reason)}</span>` : "") + `</div>`;
+  }
+  return out;
+}
 /* Huge Update: detected incident type (from the moment's own
    transcript words) with its type score, plus the Full Arc badge
    on long-form moments. "Other" stays unbadged - no evidence, no
@@ -1417,6 +1439,7 @@ function renderMoments(moments) {
           </div>
           <div class="moment-reason">${escapeHtml(m.reason)}</div>
           ${sigChips(m)}
+          ${visualLine(m)}
           <div class="moment-actions">
             <button class="ghost-btn small editCapBtn" data-i="${i}">Edit captions / trim</button>
             <button class="ghost-btn small pkgBtn" data-i="${i}">📝 Posting package</button>
@@ -3244,7 +3267,10 @@ function renderAiManager(st) {
     health = st.health || {}, hw = st.hardware || {},
     eng = st.engine || {};
   const comps = st.components.filter((c) => c.applicable);
-  const allOk = comps.every((c) => c.healthy);
+  /* Optional components (the Vision Brain) never block the
+     all-installed verdict - skipping one is a choice, not a gap. */
+  const allOk = comps.filter((c) => !c.optional)
+    .every((c) => c.healthy);
 
   /* component table */
   const body = $("aiCompBody");
@@ -3263,6 +3289,24 @@ function renderAiManager(st) {
       "<td><span class='badge " + (AI_STATUS_CLASS[c.status] || "") +
       "'>" + (AI_STATUS_LABEL[c.status] || c.status) + "</span></td>";
     body.appendChild(tr);
+    /* The optional Vision Brain gets its own Download button in
+       its row: Install AI deliberately never fetches it. */
+    if (c.id === "vision" && c.applicable &&
+        (c.status === "missing" || c.status === "corrupt")) {
+      const b = document.createElement("button");
+      b.className = "ghost-btn small";
+      b.type = "button";
+      b.textContent = c.status === "corrupt" ? "Download again"
+                                             : "Download";
+      b.disabled = !!((st.update && st.update.active) ||
+                      (st.download && st.download.active));
+      b.addEventListener("click", () =>
+        aiAct(() => api.ai_update_apply("vision"),
+              "Downloading the Vision Brain…"));
+      const td = tr.lastElementChild;
+      td.appendChild(document.createElement("br"));
+      td.appendChild(b);
+    }
   });
 
   /* storage + hardware lines */
@@ -3431,6 +3475,12 @@ $("aiBrainLegacyBtn").addEventListener("click", () =>
   aiAct(() => api.ai_set_brain("legacy"), "Setting the brain to Full 14B (Qwen2.5)…"));
 $("aiBrainLightBtn").addEventListener("click", () =>
   aiAct(() => api.ai_set_brain("light"), "Setting the brain to Light 3B…"));
+$("visionCheckToggle").addEventListener("change", async () => {
+  settings.vision_check = $("visionCheckToggle").checked;
+  try {
+    await api.save_settings({ vision_check: settings.vision_check });
+  } catch (e) { /* offline */ }
+});
 $("aiReinstallBtn").addEventListener("click", () => {
   if (!window.confirm("Reinstall the AI? This deletes the AI Brain " +
       "(~9 GB), the runtime and the speech model, then downloads " +
@@ -6229,6 +6279,8 @@ window.addEventListener("DOMContentLoaded", async () => {
     $("dlQualitySel").value = settings.download_quality || "max";
     if ($("tdCollectCheck"))
       $("tdCollectCheck").checked = settings.training_collect !== false;
+    if ($("visionCheckToggle"))
+      $("visionCheckToggle").checked = settings.vision_check !== false;
     refreshTrainingStats();
   } catch (e) { /* offline-safe defaults below */ }
   applyTheme();

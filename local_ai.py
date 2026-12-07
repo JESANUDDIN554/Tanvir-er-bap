@@ -583,6 +583,324 @@ def model_info():
 
 
 # ---------------------------------------------------------------------------
+# Vision brain: Qwen3-VL - the AI's eyes (Stage 2, optional component)
+# ---------------------------------------------------------------------------
+# The text brains above only ever READ the transcript; they cannot
+# see a chase, a face or an empty room. The vision brain is a
+# separate, OPTIONAL model (Qwen3-VL-8B-Instruct, Q4_K_M GGUF +
+# its f16 mmproj projector, both pinned below from the bartowski
+# repo's Hugging Face LFS metadata, 2026-12-07) that looks at
+# sampled frames of the finalist moments and re-ranks them.
+#
+# It is served by the SAME pinned llama.cpp engine with --mmproj,
+# on its own server state and port. The text server and the vision
+# server NEVER hold memory at the same time: starting the vision
+# server stops the text server first, and the vision pass restores
+# the text server afterwards when it was running (see
+# vision_pass_end) - the resident-server behaviour callers rely on
+# is unchanged, because chat() would lazily relaunch it anyway.
+#
+# Test hooks: ITRAJI_VISION_MODEL_FILE / ITRAJI_VISION_MMPROJ_FILE
+# point the profile at differently-named files (e.g. the smaller
+# Qwen3-VL-4B pair in a QA rig); the size gate then relaxes to the
+# same >1 MB rule the text-brain override uses.
+
+_VISION_MODEL_FILE = (os.environ.get("ITRAJI_VISION_MODEL_FILE")
+                      or "Qwen_Qwen3-VL-8B-Instruct-Q4_K_M.gguf")
+_VISION_MODEL_SIZE = 5027785184
+_VISION_MODEL_SHA256 = ("2dd93c002c8ceb0ca2e0dd37f8117bad68297352539b569"
+                        "4dbb11d4bc51e36d6")
+_VISION_MODEL_URL = ("https://huggingface.co/bartowski/"
+                     "Qwen_Qwen3-VL-8B-Instruct-GGUF/resolve/main/"
+                     "Qwen_Qwen3-VL-8B-Instruct-Q4_K_M.gguf")
+_VISION_MODEL_MIRROR_URL = ("https://hf-mirror.com/bartowski/"
+                            "Qwen_Qwen3-VL-8B-Instruct-GGUF/resolve/"
+                            "main/Qwen_Qwen3-VL-8B-Instruct-Q4_K_M.gguf")
+_VISION_MMPROJ_FILE = (os.environ.get("ITRAJI_VISION_MMPROJ_FILE")
+                       or "mmproj-Qwen_Qwen3-VL-8B-Instruct-f16.gguf")
+_VISION_MMPROJ_SIZE = 1159029920
+_VISION_MMPROJ_SHA256 = ("8c3872ce326ac133cf3c383c83e84c76f03bd5c35d1789a"
+                         "746fa7b4b13f69229")
+_VISION_MMPROJ_URL = ("https://huggingface.co/bartowski/"
+                      "Qwen_Qwen3-VL-8B-Instruct-GGUF/resolve/main/"
+                      "mmproj-Qwen_Qwen3-VL-8B-Instruct-f16.gguf")
+_VISION_MMPROJ_MIRROR_URL = ("https://hf-mirror.com/bartowski/"
+                             "Qwen_Qwen3-VL-8B-Instruct-GGUF/resolve/"
+                             "main/mmproj-Qwen_Qwen3-VL-8B-Instruct-"
+                             "f16.gguf")
+_VISION_OVERRIDDEN = bool(os.environ.get("ITRAJI_VISION_MODEL_FILE")
+                          or os.environ.get("ITRAJI_VISION_MMPROJ_FILE"))
+
+VISION_PROFILE = {
+    "key": "vision",
+    "label": "Vision brain - Qwen3-VL-8B (sees the frames)",
+    "file": _VISION_MODEL_FILE, "size": _VISION_MODEL_SIZE,
+    "sha256": _VISION_MODEL_SHA256,
+    "url": _VISION_MODEL_URL, "mirror": _VISION_MODEL_MIRROR_URL,
+    "mmproj_file": _VISION_MMPROJ_FILE, "mmproj_size": _VISION_MMPROJ_SIZE,
+    "mmproj_sha256": _VISION_MMPROJ_SHA256,
+    "mmproj_url": _VISION_MMPROJ_URL,
+    "mmproj_mirror": _VISION_MMPROJ_MIRROR_URL,
+}
+VISION_VERSION = "1.0.0"
+
+
+def _vision_file_complete(path, want_size):
+    if not os.path.isfile(path):
+        return False
+    if _VISION_OVERRIDDEN:
+        return os.path.getsize(path) > 1_000_000
+    return os.path.getsize(path) == want_size
+
+
+def _vision_find(filename, want_size):
+    for d in _gguf_dirs():
+        p = os.path.join(d, filename)
+        if _vision_file_complete(p, want_size):
+            return p
+    return None
+
+
+def vision_model_path():
+    """The complete vision GGUF on disk, or None."""
+    return _vision_find(VISION_PROFILE["file"], VISION_PROFILE["size"])
+
+
+def vision_mmproj_path():
+    """The complete vision mmproj projector on disk, or None."""
+    return _vision_find(VISION_PROFILE["mmproj_file"],
+                        VISION_PROFILE["mmproj_size"])
+
+
+def vision_ready():
+    """True when BOTH vision files are present and complete. The
+    vision pass is silently skipped whenever this is False - the
+    component is optional and nothing may depend on it."""
+    return vision_model_path() is not None and \
+        vision_mmproj_path() is not None
+
+
+def ensure_vision_files():
+    """Download the vision model + mmproj (pinned size + SHA-256
+    gates, mirror fallback) into the model download dir. Returns
+    (model_path, mmproj_path). Used by the AI Manager's optional
+    Vision Brain download - deliberately NOT part of the shared
+    start_download() flow, so Install AI never waits on it."""
+    dest_dir = model_download_dir()
+    os.makedirs(dest_dir, exist_ok=True)
+    mp = vision_model_path()
+    if mp is None:
+        mp = os.path.join(dest_dir, VISION_PROFILE["file"])
+        _download_file(VISION_PROFILE["url"], mp,
+                       "Downloading Vision Brain (Qwen3-VL)",
+                       expected_size=None if _VISION_OVERRIDDEN
+                       else VISION_PROFILE["size"],
+                       expected_sha256=None if _VISION_OVERRIDDEN
+                       else VISION_PROFILE["sha256"],
+                       fallback_urls=(VISION_PROFILE["mirror"],))
+    pp = vision_mmproj_path()
+    if pp is None:
+        pp = os.path.join(dest_dir, VISION_PROFILE["mmproj_file"])
+        _download_file(VISION_PROFILE["mmproj_url"], pp,
+                       "Downloading Vision Brain projector",
+                       expected_size=None if _VISION_OVERRIDDEN
+                       else VISION_PROFILE["mmproj_size"],
+                       expected_sha256=None if _VISION_OVERRIDDEN
+                       else VISION_PROFILE["mmproj_sha256"],
+                       fallback_urls=(VISION_PROFILE["mmproj_mirror"],))
+    if not vision_ready():
+        raise RuntimeError("Vision Brain download finished but the "
+                           "files failed their size check - please "
+                           "retry.")
+    return vision_model_path(), vision_mmproj_path()
+
+
+_vision_server = {"proc": None, "port": None, "log": None}
+_vision_lock = threading.RLock()
+
+
+def _vision_alive():
+    with _vision_lock:
+        proc = _vision_server["proc"]
+        return proc is not None and proc.poll() is None
+
+
+def _stop_vision_server():
+    with _vision_lock:
+        proc = _vision_server["proc"]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        _vision_server["proc"] = None
+        _vision_server["port"] = None
+        if _vision_server["log"] is not None:
+            try:
+                _vision_server["log"].close()
+            except Exception:  # noqa: BLE001
+                pass
+            _vision_server["log"] = None
+
+
+atexit.register(_stop_vision_server)
+
+
+def _vision_log_tail(n=1500):
+    try:
+        with open(os.path.join(LLAMA_DIR, "vision-server.log"),
+                  "r", encoding="utf-8", errors="replace") as f:
+            return f.read()[-n:]
+    except OSError:
+        return ""
+
+
+def ensure_vision_server(progress_cb=None):
+    """Start the vision llama-server (--mmproj) and return its base
+    URL. Stops the TEXT server first: the two models must never
+    hold RAM/VRAM at the same time (the 14B text brain + the 8B
+    vision brain overflow an 8 GB card and most system RAM).
+    Raises RuntimeError with a plain reason on any failure."""
+    if not vision_ready():
+        raise RuntimeError("the Vision Brain is not downloaded yet")
+    with _vision_lock:
+        if _vision_alive():
+            return f"http://127.0.0.1:{_vision_server['port']}"
+        # One model at a time: the text brain steps aside.
+        _stop_server()
+        binary = ensure_engine()
+        gpu = gpu_engine_path()
+        is_gpu = bool(gpu) and os.path.abspath(binary) == \
+            os.path.abspath(gpu)
+        if is_gpu:
+            attempts = [(8192, ["--fit", "on"]),
+                        (8192, ["-ngl", "20"]),
+                        (4096, [])]
+        else:
+            attempts = [(8192, []), (4096, [])]
+        last_err = None
+        for ctx, extra in attempts:
+            try:
+                return _launch_vision_server(binary, extra_args=extra,
+                                             ctx=ctx,
+                                             progress_cb=progress_cb)
+            except RuntimeError as e:
+                last_err = e
+        raise last_err
+
+
+def _launch_vision_server(binary, progress_cb=None, extra_args=(),
+                          ctx=None):
+    """Launch llama-server with the vision model + --mmproj and
+    wait for its health check (mirrors _launch_server, own state)."""
+    port = _free_port()
+    try:
+        os.makedirs(LLAMA_DIR, exist_ok=True)
+        log = open(os.path.join(LLAMA_DIR, "vision-server.log"), "ab")
+    except OSError:
+        log = open(os.devnull, "ab")
+    cmd = [binary, "-m", vision_model_path(),
+           "--mmproj", vision_mmproj_path(),
+           "--host", "127.0.0.1", "--port", str(port),
+           "-t", str(os.cpu_count() or 4)]
+    if ctx:
+        cmd += ["-c", str(ctx)]
+    cmd += [str(a) for a in extra_args]
+    proc = subprocess.Popen(cmd, stdout=log, stderr=log)
+    _vision_server.update(proc=proc, port=port, log=log)
+    base = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 300
+    tick = 0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            tail = _vision_log_tail()
+            _stop_vision_server()
+            raise RuntimeError(
+                "Vision Brain engine exited while loading the "
+                "model. " + tail[-400:])
+        try:
+            r = requests.get(base + "/health", timeout=2)
+            if r.status_code == 200:
+                if progress_cb:
+                    progress_cb(8, "Vision Brain ready")
+                return base
+        except requests.RequestException:
+            pass
+        tick += 1
+        if progress_cb and tick % 5 == 0:
+            progress_cb(5, "Starting Vision Brain "
+                           "(loading the model into memory)")
+        time.sleep(1)
+    _stop_vision_server()
+    raise RuntimeError("Vision Brain engine did not become ready "
+                       "in 5 minutes. " + _vision_log_tail()[-400:])
+
+
+def vision_chat(image_b64_list, prompt, progress_cb=None):
+    """One vision chat round-trip: sampled frames (base64 JPEGs)
+    plus a text prompt, against the vision server. Returns the
+    reply text. Raises RuntimeError on any failure - callers treat
+    the vision pass as best-effort and fall back to text scores."""
+    base = ensure_vision_server(progress_cb)
+    content = [{"type": "text", "text": prompt}]
+    for b64 in image_b64_list:
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64," + b64},
+        })
+    payload = {"model": VISION_PROFILE["file"],
+               "messages": [{"role": "user", "content": content}],
+               "temperature": 0.2, "max_tokens": 512,
+               "chat_template_kwargs": {"enable_thinking": False}}
+    t0 = time.time()
+    try:
+        r = requests.post(base + "/v1/chat/completions",
+                          json=payload, timeout=(10, 900))
+        r.raise_for_status()
+        reply = r.json()["choices"][0]["message"]["content"]
+        reply = _strip_think(reply or "")
+        try:
+            import admin
+            admin.log_api_call("Vision Brain (local)",
+                               VISION_PROFILE["file"], "ok",
+                               (time.time() - t0) * 1000.0,
+                               kind="vision")
+        except Exception:  # noqa: BLE001 - telemetry only
+            pass
+        return reply
+    except requests.HTTPError as e:
+        raise RuntimeError(f"Vision Brain server error: {e}") from e
+    except (requests.RequestException, KeyError, IndexError,
+            TypeError, ValueError) as e:
+        raise RuntimeError(f"Vision Brain request failed: {e}") from e
+
+
+def vision_pass_begin():
+    """Prepare for a vision pass: note whether the text server was
+    resident (its state token goes to vision_pass_end). Starting
+    the vision server itself stops the text server."""
+    return _server_alive()
+
+
+def vision_pass_end(was_text_running):
+    """End a vision pass: stop the vision server, and when the
+    text server was resident before the pass, bring it back so
+    the app is left exactly as it was. Fail-silent: a restore
+    failure must never break the detection that just finished -
+    the next chat() relaunches the text server lazily anyway."""
+    _stop_vision_server()
+    if was_text_running:
+        try:
+            ensure_server()
+        except Exception:  # noqa: BLE001 - lazy relaunch covers it
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Moving the model to a new storage location
 # ---------------------------------------------------------------------------
 
