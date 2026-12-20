@@ -41,6 +41,33 @@ class TranscriptionTimestampTests(unittest.TestCase):
              {"start": 3.0, "end": 4.0, "word": "later"}])
 
 
+class MomentWindowIndexTests(unittest.TestCase):
+    def test_binary_search_matches_intersection_boundaries(self):
+        words = [
+            {"start": 0.0, "end": 0.5, "word": "before"},
+            {"start": 0.5, "end": 1.0, "word": "touching"},
+            {"start": 1.0, "end": 1.5, "word": "inside"},
+            {"start": 1.5, "end": 2.0, "word": "after"},
+        ]
+        starts = [w["start"] for w in words]
+        ends = [w["end"] for w in words]
+        got = pipeline._window_word_slice(words, starts, ends, 1.0, 1.5)
+        self.assertEqual([w["word"] for w in got], ["inside"])
+
+    def test_empty_and_full_range_windows(self):
+        words = [
+            {"start": 0.0, "end": 0.5, "word": "one"},
+            {"start": 0.5, "end": 1.0, "word": "two"},
+        ]
+        starts = [w["start"] for w in words]
+        ends = [w["end"] for w in words]
+        self.assertEqual(
+            pipeline._window_word_slice(words, starts, ends, 2.0, 3.0), [])
+        self.assertEqual(
+            pipeline._window_word_slice(words, starts, ends, 0.0, 1.0),
+            words)
+
+
 class MomentRankingTests(unittest.TestCase):
     def test_transcript_quality_contributes_without_rewriting_base_score(self):
         weak = {"hook": 20, "retention": 30, "emotion": 25, "story": 20}
