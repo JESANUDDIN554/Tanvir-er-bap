@@ -2542,13 +2542,16 @@ def _visual_cache_key(video_path):
 
 
 def _motion_timeline(video_path, duration):
-    """(per-second mean motion 0..1, per-second cut counts) from a
-    single streamed ffmpeg pass, or (None, None)."""
+    """Per-second motion, cut counts and near-black pixel ratios.
+
+    Metrics share one tiny streamed ffmpeg pass. A strict near-black
+    threshold avoids treating ordinary low-light/night footage as blank.
+    """
     import math
     try:
         import numpy as np
     except ImportError:
-        return None, None
+        return None, None, None
     fps = 2 if duration <= 4 * 3600 else 1
     fw, fh = 160, 90
     frame_bytes = fw * fh
@@ -2561,20 +2564,22 @@ def _motion_timeline(video_path, duration):
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL)
     except OSError:
-        return None, None
-    diffs = []
+        return None, None, None
+    diffs, black_ratios = [], []
     try:
         prev = None
         while True:
             raw = proc.stdout.read(frame_bytes)
             if not raw or len(raw) < frame_bytes:
                 break
-            fr = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
+            pixels = np.frombuffer(raw, dtype=np.uint8)
+            fr = pixels.astype(np.float32)
+            black_ratios.append(float(np.mean(pixels < 8)))
             if prev is not None:
                 diffs.append(float(np.mean(np.abs(fr - prev))) / 255.0)
             prev = fr
     except Exception:  # noqa: BLE001 - best-effort pass
-        diffs = []
+        diffs, black_ratios = [], []
     finally:
         try:
             proc.stdout.close()
@@ -2588,20 +2593,28 @@ def _motion_timeline(video_path, duration):
             except Exception:  # noqa: BLE001
                 pass
     if len(diffs) < fps:
-        return None, None
+        return None, None, None
     n_sec = int(math.ceil(len(diffs) / fps))
     motion = [0.0] * n_sec
     cuts = [0] * n_sec
+    black = [0.0] * n_sec
+    black_n = [0] * n_sec
     for i, d in enumerate(diffs):
-        s = i // fps
-        motion[s] += d
+        sec = i // fps
+        motion[sec] += d
         if d > _VISUAL_CUT_DIFF:
-            cuts[s] += 1
-    per = float(fps)
-    motion = [round(m / per, 4) for m in motion]
-    return motion, cuts
-
-
+            cuts[sec] += 1
+    # Associate each difference with its later frame, so the arrays
+    # describe the same per-second windows.
+    for i, ratio in enumerate(black_ratios[1:]):
+        sec = i // fps
+        if sec < n_sec:
+            black[sec] += ratio
+            black_n[sec] += 1
+    motion = [round(v / float(fps), 4) for v in motion]
+    black = [round(black[i] / max(1, black_n[i]), 4)
+             for i in range(n_sec)]
+    return motion, cuts, black
 def _face_timeline(video_path, duration):
     """Sparse face samples: (times, present 0/1, max face area
     fraction) every _VISUAL_FACE_EVERY_S seconds, or None when no
@@ -2653,7 +2666,7 @@ def _build_visual_profile(video_path, audio_profile=None):
     duration = probe_duration(video_path) or 0.0
     if not duration:
         return None
-    motion, cuts = _motion_timeline(video_path, duration)
+    motion, cuts, black = _motion_timeline(video_path, duration)
     audio = audio_profile
     if audio is None:
         audio = audio_energy_profile(video_path, bucket_s=1.0)
@@ -2661,15 +2674,13 @@ def _build_visual_profile(video_path, audio_profile=None):
     if motion is None and audio is None and faces is None:
         return None
     prof = {"duration": round(duration, 2), "motion": motion,
-            "cuts": cuts, "audio": audio, "face": faces,
-            "motion_p95": 0.0}
+            "cuts": cuts, "black": black, "audio": audio,
+            "face": faces, "motion_p95": 0.0}
     if motion:
         srt = sorted(motion)
         prof["motion_p95"] = srt[min(len(srt) - 1,
                                      int(0.95 * len(srt)))]
     return prof
-
-
 def visual_profile(video_path, audio_profile=None):
     """The video's Stage-1 visual timeline (see the section
     comment), cached per (path, size, mtime); None when every pass
@@ -2696,11 +2707,7 @@ def visual_profile(video_path, audio_profile=None):
 
 
 def visual_window_score(profile, start, end):
-    """(visual_score 0-100, components dict) for one window from a
-    visual_profile, or (None, {}) when nothing could be measured.
-    Components are normalised against the video itself (motion by
-    its own 95th percentile, loudness as arousal above its own
-    median), so a quiet video's one loud moment still scores."""
+    """Return (score 0-100, component scores) for a candidate window."""
     import math
     if not profile:
         return None, {}
@@ -2722,8 +2729,7 @@ def visual_window_score(profile, start, end):
         hi = min(len(cuts), int(math.ceil(end)))
         seg = cuts[lo:hi]
         if seg:
-            per_min = sum(seg) / dur * 60.0
-            comps["cuts"] = min(100.0, per_min * 5.0)
+            comps["cuts"] = min(100.0, sum(seg) / dur * 300.0)
     if profile.get("audio"):
         lvl = _window_audio_level(profile["audio"], start, end)
         if lvl is not None:
@@ -2739,22 +2745,24 @@ def visual_window_score(profile, start, end):
             size = (sum(areas) / len(areas)) if areas else 0.0
             comps["face"] = (0.55 * presence * 100.0
                              + 0.45 * min(100.0, size * 350.0))
-    weights = {"motion": 0.35, "loudness": 0.25, "face": 0.25,
-               "cuts": 0.15}
+    black = profile.get("black")
+    if black:
+        lo = max(0, int(start))
+        hi = min(len(black), int(math.ceil(end)))
+        seg = black[lo:hi]
+        if seg:
+            comps["picture"] = 100.0 * (1.0 - sum(seg) / len(seg))
+    weights = {"motion": 0.32, "loudness": 0.23, "face": 0.23,
+               "cuts": 0.12, "picture": 0.10}
     avail = [k for k in weights if k in comps]
     if not avail:
         return None, {}
     score = (sum(weights[k] * comps[k] for k in avail)
              / sum(weights[k] for k in avail))
-    # A window that is effectively all black is not useful footage,
-    # even if its soundtrack is loud. Keep a small nonzero score so
-    # it remains inspectable rather than silently disappearing.
     if comps.get("picture", 100.0) <= 2.0:
         score = min(score, 15.0)
     return int(round(score)), {k: int(round(v))
                                for k, v in comps.items()}
-
-
 def _attach_visual_scores(moments, video_path, audio_profile=None):
     """Stage 1: attach visual_score / visual / combined_score to
     every candidate moment. Fail-silent: on any problem the
