@@ -3394,6 +3394,11 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             virality, hook_s, flow_s, value_s, parts, sigs = \
                 _score_offline_window(win_words, prev_content, e - s,
                                       category=category)
+            # Keep novelty relative to the preceding scan window:
+            # update prev_content only after this candidate is scored.
+            quality = _subscores(
+                win_words, prev_content, e - s, category=category,
+                audio_level=_window_audio_level(audio_profile, s, e))
             prev_content = _content_words(win_words)
             # Huge Update: bodycam incident-type boost joins the
             # SELECTION ranking only (stored virality is untouched):
@@ -3401,9 +3406,6 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             # windows when the project category is Bodycam.
             tboost = (classify_incident_type(win_words)["boost"]
                       if category == "bodycam" else 0)
-            quality = _subscores(
-                win_words, prev_content, e - s, category=category,
-                audio_level=_window_audio_level(audio_profile, s, e))
             scored.append((virality, s, e, win_words, hook_s, flow_s,
                            value_s, parts, sigs, tboost, quality))
 
