@@ -1189,6 +1189,71 @@ class _LazyFeatures:
         return self._frames(a, max(a, b))
 
 
+def _segment_word_dicts(seg):
+    """Convert one Whisper segment to word records.
+
+    Prefer Whisper's real word timestamps. If the backend omits them,
+    allocate the segment duration by token character weight rather than
+    equal slices; this is a better fallback for words of very different
+    lengths while preserving the exact segment endpoints.
+    """
+    out = []
+    if getattr(seg, "words", None):
+        for word in seg.words:
+            token = str(getattr(word, "word", "")).strip()
+            if not token:
+                continue
+            try:
+                start, end = float(word.start), float(word.end)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            out.append({"start": start, "end": end, "word": token})
+        return out
+
+    tokens = str(getattr(seg, "text", "")).strip().split()
+    if not tokens:
+        return out
+    try:
+        start, end = float(seg.start), float(seg.end)
+    except (AttributeError, TypeError, ValueError):
+        return out
+    duration = end - start
+    if duration <= 0:
+        return out
+    weights = [max(1, len(token.strip(".,!?;:\"'()[]{}"))) for token in tokens]
+    total = float(sum(weights))
+    cursor = start
+    for index, (token, weight) in enumerate(zip(tokens, weights)):
+        token_end = (end if index == len(tokens) - 1
+                     else cursor + duration * weight / total)
+        out.append({"start": cursor, "end": token_end, "word": token})
+        cursor = token_end
+    return out
+
+
+def _bound_transcribed_words(words, audio_dur):
+    """Validate and bound transcript words to the source audio timeline."""
+    bounded = []
+    try:
+        duration = max(0.0, float(audio_dur))
+    except (TypeError, ValueError):
+        return []
+    for item in words:
+        token = str(item.get("word", "")).strip()
+        if not token:
+            continue
+        try:
+            start = max(0.0, float(item["start"]))
+            end = min(duration, float(item["end"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if start >= duration or end <= start:
+            continue
+        bounded.append({"start": start, "end": end, "word": token})
+    bounded.sort(key=lambda item: item["start"])
+    return bounded
+
+
 def _collect_words(segments, audio_dur, progress_cb, pct):
     """Segment -> word dicts: a mirror of the collector inside
     transcribe() (same progress formula, same segment-level
@@ -1203,23 +1268,7 @@ def _collect_words(segments, audio_dur, progress_cb, pct):
                 progress_cb(p, f"Transcribing audio - "
                             f"{_fmt_clock(seg.end)} of "
                             f"{_fmt_clock(audio_dur)}")
-        if seg.words:
-            for w in seg.words:
-                out.append(
-                    {"start": float(w.start), "end": float(w.end),
-                     "word": w.word.strip()}
-                )
-        else:
-            tokens = seg.text.strip().split()
-            if not tokens:
-                continue
-            dur = (seg.end - seg.start) / len(tokens)
-            for j, tok in enumerate(tokens):
-                out.append({
-                    "start": seg.start + j * dur,
-                    "end": seg.start + (j + 1) * dur,
-                    "word": tok,
-                })
+        out.extend(_segment_word_dicts(seg))
     return out
 
 
@@ -1326,13 +1375,7 @@ def _transcribe_chunked(model, wav_path, lang, progress_cb):
                             "voice filtering)")
             words = _chunked_decode(model, reader, lang, progress_cb,
                                     pct, use_vad=False)
-        words = [w for w in words if w["word"]]
-        bounded = []
-        for w in words:
-            if w["start"] >= audio_dur:
-                continue
-            w["end"] = min(w["end"], audio_dur)
-            bounded.append(w)
+        bounded = _bound_transcribed_words(words, audio_dur)
         if progress_cb:
             progress_cb(100, f"Transcription complete "
                              f"({len(bounded)} words)")
@@ -1615,25 +1658,7 @@ def _transcribe_once(video_path, model_name="base", progress_cb=None,
                     progress_cb(pct, f"Transcribing audio - "
                                 f"{_fmt_clock(seg.end)} of "
                                 f"{_fmt_clock(audio_dur)}")
-            if seg.words:
-                for w in seg.words:
-                    out.append(
-                        {"start": float(w.start), "end": float(w.end),
-                         "word": w.word.strip()}
-                    )
-            else:
-                # fall back to segment-level timing split evenly
-                # across tokens
-                tokens = seg.text.strip().split()
-                if not tokens:
-                    continue
-                dur = (seg.end - seg.start) / len(tokens)
-                for j, tok in enumerate(tokens):
-                    out.append({
-                        "start": seg.start + j * dur,
-                        "end": seg.start + (j + 1) * dur,
-                        "word": tok,
-                    })
+            out.extend(_segment_word_dicts(seg))
         return out
 
     try:
@@ -1663,19 +1688,11 @@ def _transcribe_once(video_path, model_name="base", progress_cb=None,
             audio, word_timestamps=True, vad_filter=False,
             language=lang)
         words = _collect(segments)
-    words = [w for w in words if w["word"]]
-    # Word timings must live inside the audio they came from. On
-    # near-silent or pathological input the decoder can emit words
-    # stamped far past the end of the file, and every downstream
-    # window (detection, captions, exports) trusts those numbers.
+    # Word timings must be finite, positive and inside the audio
+    # they came from. Invalid decoder timestamps must not leak into
+    # detection, captions or exports.
     audio_dur = len(audio) / 16000.0
-    bounded = []
-    for w in words:
-        if w["start"] >= audio_dur:
-            continue
-        w["end"] = min(w["end"], audio_dur)
-        bounded.append(w)
-    words = bounded
+    words = _bound_transcribed_words(words, audio_dur)
     if progress_cb:
         progress_cb(100, f"Transcription complete ({len(words)} words)")
     return words

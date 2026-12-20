@@ -5,6 +5,42 @@ import unittest
 import pipeline
 
 
+class TranscriptionTimestampTests(unittest.TestCase):
+    def test_segment_fallback_weights_longer_tokens_more_than_short_tokens(self):
+        from types import SimpleNamespace
+        segment = SimpleNamespace(start=2.0, end=8.0, text="I extraordinary")
+        words = pipeline._segment_word_dicts(segment)
+        self.assertEqual([w["word"] for w in words], ["I", "extraordinary"])
+        self.assertAlmostEqual(words[0]["start"], 2.0)
+        self.assertAlmostEqual(words[0]["end"], 2.0 + 6.0 / 14.0)
+        self.assertAlmostEqual(words[-1]["end"], 8.0)
+
+    def test_real_word_timestamps_are_preferred(self):
+        from types import SimpleNamespace
+        segment = SimpleNamespace(
+            start=0.0, end=4.0, text="wrong fallback",
+            words=[
+                SimpleNamespace(start=0.2, end=0.8, word=" right "),
+                SimpleNamespace(start=1.1, end=1.7, word=" timing"),
+            ])
+        self.assertEqual(
+            pipeline._segment_word_dicts(segment),
+            [{"start": 0.2, "end": 0.8, "word": "right"},
+             {"start": 1.1, "end": 1.7, "word": "timing"}])
+
+    def test_word_bounds_reject_invalid_and_sort_chronologically(self):
+        words = [
+            {"start": 3.0, "end": 5.0, "word": "later"},
+            {"start": -1.0, "end": 0.5, "word": "early"},
+            {"start": 8.0, "end": 9.0, "word": "outside"},
+            {"start": 2.0, "end": 1.0, "word": "invalid"},
+        ]
+        self.assertEqual(
+            pipeline._bound_transcribed_words(words, 4.0),
+            [{"start": 0.0, "end": 0.5, "word": "early"},
+             {"start": 3.0, "end": 4.0, "word": "later"}])
+
+
 class MomentRankingTests(unittest.TestCase):
     def test_transcript_quality_contributes_without_rewriting_base_score(self):
         weak = {"hook": 20, "retention": 30, "emotion": 25, "story": 20}
