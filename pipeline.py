@@ -3335,6 +3335,19 @@ def _extract_title_hook(win_words):
     return title, hook
 
 
+def _window_word_slice(words, starts, ends, window_start, window_end):
+    """Return transcript words intersecting a time window.
+
+    Transcription output is chronological, so two binary searches avoid
+    rescanning the full transcript for every overlapping candidate.
+    The end boundary is exclusive, matching the detector's old filter.
+    """
+    from bisect import bisect_left, bisect_right
+    left = bisect_right(ends, window_start)
+    right = bisect_left(starts, window_end)
+    return words[left:right]
+
+
 def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
                            category="general", audio_profile=None,
                            video_path=None):
@@ -3350,6 +3363,11 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
     if not words or clip_max_s <= 0 or max_clips <= 0:
         return []
     dur = words[-1]["end"]
+    # Build monotonic timestamp indexes once. Candidate windows overlap
+    # heavily, so binary-searching their boundaries avoids an O(words)
+    # scan for every candidate while preserving exact boundary semantics.
+    word_starts = [w["start"] for w in words]
+    word_ends = [w["end"] for w in words]
     # Candidate window lengths spanning the requested RANGE - the old
     # code used one fixed midpoint length, so every moment came out
     # the same size. Windows at min / mid / max lengths are scored
@@ -3376,8 +3394,8 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             candidates.append((max(0.0, dur - win_len), dur))
         prev_content = set()
         for ws, we in candidates:
-            win_words = [w for w in words
-                         if w["end"] > ws and w["start"] < we]
+            win_words = _window_word_slice(
+                words, word_starts, word_ends, ws, we)
             if len(win_words) < 12:
                 prev_content = _content_words(win_words)
                 continue
