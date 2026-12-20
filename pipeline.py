@@ -3335,17 +3335,19 @@ def _extract_title_hook(win_words):
     return title, hook
 
 
-def _window_word_slice(words, starts, ends, window_start, window_end):
+def _window_word_slice(words, starts, prefix_max_ends,
+                       window_start, window_end):
     """Return transcript words intersecting a time window.
 
-    Transcription output is chronological, so two binary searches avoid
-    rescanning the full transcript for every overlapping candidate.
+    Starts are chronological. A prefix maximum of end times lets the
+    first search safely skip words that cannot overlap, even when ASR
+    timestamps overlap or end times are not themselves monotonic.
     The end boundary is exclusive, matching the detector's old filter.
     """
     from bisect import bisect_left, bisect_right
-    left = bisect_right(ends, window_start)
+    left = bisect_right(prefix_max_ends, window_start)
     right = bisect_left(starts, window_end)
-    return words[left:right]
+    return [w for w in words[left:right] if w["end"] > window_start]
 
 
 def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
@@ -3367,7 +3369,11 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
     # heavily, so binary-searching their boundaries avoids an O(words)
     # scan for every candidate while preserving exact boundary semantics.
     word_starts = [w["start"] for w in words]
-    word_ends = [w["end"] for w in words]
+    word_prefix_max_ends = []
+    latest_end = float("-inf")
+    for word in words:
+        latest_end = max(latest_end, word["end"])
+        word_prefix_max_ends.append(latest_end)
     # Candidate window lengths spanning the requested RANGE - the old
     # code used one fixed midpoint length, so every moment came out
     # the same size. Windows at min / mid / max lengths are scored
@@ -3395,7 +3401,7 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
         prev_content = set()
         for ws, we in candidates:
             win_words = _window_word_slice(
-                words, word_starts, word_ends, ws, we)
+                words, word_starts, word_prefix_max_ends, ws, we)
             if len(win_words) < 12:
                 prev_content = _content_words(win_words)
                 continue
