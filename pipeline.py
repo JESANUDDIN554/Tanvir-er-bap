@@ -2746,6 +2746,11 @@ def visual_window_score(profile, start, end):
         return None, {}
     score = (sum(weights[k] * comps[k] for k in avail)
              / sum(weights[k] for k in avail))
+    # A window that is effectively all black is not useful footage,
+    # even if its soundtrack is loud. Keep a small nonzero score so
+    # it remains inspectable rather than silently disappearing.
+    if comps.get("picture", 100.0) <= 2.0:
+        score = min(score, 15.0)
     return int(round(score)), {k: int(round(v))
                                for k, v in comps.items()}
 
