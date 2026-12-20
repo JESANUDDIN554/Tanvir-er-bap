@@ -38,6 +38,24 @@ class MomentBoundaryTests(unittest.TestCase):
         self.assertEqual(moment, {"start": 1.42, "end": 4.61})
 
 
+    def test_audio_cache_key_tracks_file_signature_and_bucket_size(self):
+        import os
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(b"first")
+            path = handle.name
+        try:
+            first = pipeline._audio_profile_cache_key(path, 1.0)
+            second = pipeline._audio_profile_cache_key(path, 0.5)
+            self.assertNotEqual(first, second)
+            with open(path, "ab") as handle:
+                handle.write(b"changed")
+            changed = pipeline._audio_profile_cache_key(path, 1.0)
+            self.assertNotEqual(first, changed)
+        finally:
+            os.remove(path)
+
 class ExtractiveHookTests(unittest.TestCase):
     def test_prefers_energetic_punctuated_sentence(self):
         words = [{"word": w} for w in

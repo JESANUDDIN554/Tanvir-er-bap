@@ -2364,6 +2364,21 @@ def category_info(category):
     return key, CATEGORIES[key]
 
 
+_AUDIO_PROFILE_CACHE = {}
+_AUDIO_PROFILE_CACHE_LOCK = threading.Lock()
+
+
+def _audio_profile_cache_key(video_path, bucket_s):
+    """File-signature key so repeated detection can reuse the audio scan."""
+    try:
+        st = os.stat(video_path)
+        return (os.path.abspath(video_path), st.st_size,
+                getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)),
+                float(bucket_s))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def audio_energy_profile(video_path, bucket_s=1.0):
     """Per-bucket voice level of a video's audio, or None.
 
@@ -2373,6 +2388,14 @@ def audio_energy_profile(video_path, bucket_s=1.0):
     first element... (kept simple: returns (buckets, median_db)).
     Any failure (no audio stream, ffmpeg error) returns None - the
     scorers then simply drop their audio terms."""
+    if not video_path:
+        return None
+    cache_key = _audio_profile_cache_key(video_path, bucket_s)
+    if cache_key is not None:
+        with _AUDIO_PROFILE_CACHE_LOCK:
+            cached = _AUDIO_PROFILE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     import math
     try:
         import numpy as np
@@ -2423,7 +2446,13 @@ def audio_energy_profile(video_path, bucket_s=1.0):
         return None
     means = sorted(b["mean_db"] for b in buckets)
     median_db = means[len(means) // 2]
-    return buckets, median_db
+    result = (buckets, median_db)
+    if cache_key is not None:
+        with _AUDIO_PROFILE_CACHE_LOCK:
+            _AUDIO_PROFILE_CACHE[cache_key] = result
+            while len(_AUDIO_PROFILE_CACHE) > 4:
+                _AUDIO_PROFILE_CACHE.pop(next(iter(_AUDIO_PROFILE_CACHE)))
+    return result
 
 
 def _window_audio_level(profile, start, end):
