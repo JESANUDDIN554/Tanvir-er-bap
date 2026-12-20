@@ -1987,17 +1987,25 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     # this ranking (stored virality stays the model's own number).
     # Stage 1: ranking uses combined_score (words + picture) when
     # the visual pass measured the moment, else plain virality.
-    if category == "bodycam":
-        for m in moments:
-            ww = [w for w in words
-                  if w["end"] > m["start"] and w["start"] < m["end"]]
+    # Transcript quality is measured for every candidate before
+    # non-max suppression, so a strong narrative can beat a merely
+    # keyword-dense window. Keep the model's virality untouched.
+    prev_content = set()
+    for m in sorted(moments, key=lambda x: x["start"]):
+        ww = [w for w in words
+              if w["end"] > m["start"] and w["start"] < m["end"]]
+        audio_level = _window_audio_level(
+            audio_profile, m["start"], m["end"])
+        sub = _subscores(ww, prev_content, m["end"] - m["start"],
+                         category=category, audio_level=audio_level)
+        m["_selection_score"] = _moment_rank_score(
+            m.get("combined_score", m["virality"]), sub)
+        if category == "bodycam":
             m["_tboost"] = classify_incident_type(ww)["boost"]
-        moments.sort(key=lambda m: m.get("combined_score",
-                                         m["virality"])
-                     + m.get("_tboost", 0), reverse=True)
-    else:
-        moments.sort(key=lambda m: m.get("combined_score",
-                                         m["virality"]), reverse=True)
+        prev_content = _content_words(ww)
+    moments.sort(key=lambda m: m.get("_selection_score",
+                                     m["virality"])
+                 + m.get("_tboost", 0), reverse=True)
     # Stage 2 over-fetch: when the Vision Brain will re-rank, keep
     # up to 3x the requested count as finalists; the vision pass
     # below cuts the list back to max_clips after looking at them.
@@ -2046,6 +2054,8 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             audio_level=_window_audio_level(audio_profile,
                                             m["start"], m["end"]))
         prev_content = _content_words(ww)
+    for m in picked:
+        m.pop("_selection_score", None)
     if progress_cb:
         progress_cb(100, f"Found {len(picked)} moments")
     return picked
@@ -2848,7 +2858,8 @@ def _vision_pass(moments, video_path, progress_cb=None):
                     "best_frame_index": bf,
                 }
                 m["vision_best_frame_t"] = round(frames[bf][0], 2)
-                base = m.get("combined_score", m["virality"])
+                base = m.get("_selection_score",
+                               m.get("combined_score", m["virality"]))
                 m["final_score"] = int(round(0.60 * base + 0.40 * vs))
                 fails = 0
             except Exception:  # noqa: BLE001 - per-moment best effort
@@ -3048,6 +3059,23 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
     # (transcript evidence only - see classify_incident_type).
     moment["incident_type"] = classify_incident_type(win_words)
     return moment
+
+
+def _moment_rank_score(base_score, subscores):
+    """Blend the primary model/visual score with transcript quality.
+
+    Ranking-only: the published virality score is never rewritten.
+    A modest 28% transcript-quality contribution rewards hooks,
+    retention, emotion and narrative completeness without allowing
+    a single keyword to dominate the model's judgement.
+    """
+    quality = (
+        0.30 * float(subscores.get("hook", 50))
+        + 0.25 * float(subscores.get("retention", 50))
+        + 0.20 * float(subscores.get("emotion", 50))
+        + 0.25 * float(subscores.get("story", 50))
+    )
+    return int(round(0.72 * float(base_score) + 0.28 * quality))
 
 
 # ---------------------------------------------------------------------------
@@ -3373,8 +3401,11 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             # windows when the project category is Bodycam.
             tboost = (classify_incident_type(win_words)["boost"]
                       if category == "bodycam" else 0)
+            quality = _subscores(
+                win_words, prev_content, e - s, category=category,
+                audio_level=_window_audio_level(audio_profile, s, e))
             scored.append((virality, s, e, win_words, hook_s, flow_s,
-                           value_s, parts, sigs, tboost))
+                           value_s, parts, sigs, tboost, quality))
 
     # Stage 1 visual signals join the offline ranking the same way
     # they join the built-in AI's (fail-silent): each candidate's
@@ -3396,8 +3427,9 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             vis_map = {}
 
     # non-max suppression: keep best-first, drop heavy overlaps
-    scored.sort(key=lambda x: vis_map.get(
-        (x[1], x[2]), (None, None, x[0]))[2] + x[-1], reverse=True)
+    scored.sort(key=lambda x: _moment_rank_score(
+        vis_map.get((x[1], x[2]), (None, None, x[0]))[2], x[-1])
+        + x[-2], reverse=True)
     picked = []
     for item in scored:
         _, s, e, *_rest = item
@@ -3414,7 +3446,7 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
 
     moments = []
     for (virality, s, e, win_words, hook_s, flow_s, value_s,
-            parts, sigs, _tboost) in picked:
+            parts, sigs, _tboost, _quality) in picked:
         title, hook = _extract_title_hook(win_words)
         moments.append({
             "start": round(s, 2),
@@ -3446,7 +3478,12 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             audio_level=_window_audio_level(audio_profile,
                                             m["start"], m["end"]))
         prev_content = _content_words(mw)
-    moments.sort(key=lambda m: m["virality"], reverse=True)
+        m["_selection_score"] = _moment_rank_score(
+            m.get("combined_score", m["virality"]), m["scores"])
+    moments.sort(key=lambda m: m.get("_selection_score",
+                                     m["virality"]), reverse=True)
+    for m in moments:
+        m.pop("_selection_score", None)
     return moments
 
 

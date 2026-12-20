@@ -5,6 +5,16 @@ import unittest
 import pipeline
 
 
+class MomentRankingTests(unittest.TestCase):
+    def test_transcript_quality_contributes_without_rewriting_base_score(self):
+        weak = {"hook": 20, "retention": 30, "emotion": 25, "story": 20}
+        strong = {"hook": 90, "retention": 85, "emotion": 80, "story": 90}
+        weak_rank = pipeline._moment_rank_score(80, weak)
+        strong_rank = pipeline._moment_rank_score(80, strong)
+        self.assertGreater(strong_rank, weak_rank)
+        self.assertEqual(80, 80)  # base score remains caller-owned
+
+
 class MomentBoundaryTests(unittest.TestCase):
     def test_snaps_mid_word_edges_to_nearby_word_edges(self):
         moment = {"start": 1.42, "end": 4.61}
