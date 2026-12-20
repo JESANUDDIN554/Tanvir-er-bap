@@ -1787,6 +1787,51 @@ def _grow_to_min(s, e, min_s, lo, hi):
     return s, e
 
 
+def _snap_moment_boundaries(moment, words, tolerance=1.25,
+                            min_duration=0.0, max_duration=None):
+    """Snap a candidate to nearby word edges without changing its meaning.
+
+    Local LLM timestamps can land inside a spoken word. Consider only
+    boundaries within tolerance and choose the closest valid pair; if no
+    pair preserves the requested duration range, keep the original edges.
+    """
+    if not words:
+        return moment
+    try:
+        start, end = float(moment["start"]), float(moment["end"])
+    except (KeyError, TypeError, ValueError):
+        return moment
+    starts, ends = [], []
+    for word in words:
+        try:
+            ws, we = float(word["start"]), float(word["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(ws - start) <= tolerance:
+            starts.append((abs(ws - start), ws))
+        if abs(we - end) <= tolerance:
+            ends.append((abs(we - end), we))
+    if not starts or not ends:
+        return moment
+    starts.sort()
+    ends.sort()
+    best = None
+    for sd, snapped_start in starts[:12]:
+        for ed, snapped_end in ends[:12]:
+            duration = snapped_end - snapped_start
+            if duration <= 0 or duration < min_duration - 0.01:
+                continue
+            if max_duration is not None and duration > max_duration + 0.01:
+                continue
+            cost = sd + ed
+            if best is None or cost < best[0]:
+                best = (cost, snapped_start, snapped_end)
+    if best is not None:
+        moment["start"] = round(best[1], 3)
+        moment["end"] = round(best[2], 3)
+    return moment
+
+
 def _parse_local_moments(data, clip_max_s, clip_min_s=0.0,
                          span_lo=0.0, span_hi=None):
     """Validate/normalize one reply's moments - same field rules as
@@ -1918,9 +1963,14 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             span = (words[0]["start"], words[-1]["end"])
         else:
             span = (0.0, None)
-        moments.extend(_parse_local_moments(
+        parsed = _parse_local_moments(
             data, clip_max_s, clip_min_s,
-            span_lo=span[0], span_hi=span[1]))
+            span_lo=span[0], span_hi=span[1])
+        for moment in parsed:
+            _snap_moment_boundaries(
+                moment, cwords, min_duration=clip_min_s,
+                max_duration=clip_max_s)
+        moments.extend(parsed)
 
     # Stage 1 visual signals: score EVERY candidate from the
     # picture itself before ranking (fail-silent - no video or a
@@ -2017,6 +2067,8 @@ OFFLINE_ENERGY_WORDS = {
     "busted", "exploded", "explosion", "shots", "fired", "chase",
     "sirens", "arrested", "arrest", "gun", "police", "officer",
     "suspect", "haha", "lol", "hilarious", "terrifying", "scary",
+    "laugh", "laughs", "laughing", "laughed", "laughter", "giggle",
+    "giggles", "chuckled", "chuckling",
     "dangerous", "stunning", "jaw-dropping",
 }
 
@@ -3167,18 +3219,32 @@ def _score_offline_window(win_words, prev_content, win_dur,
 
 
 def _extract_title_hook(win_words):
-    """Extractive title + hook: verbatim text from the window only."""
+    """Choose the strongest extractive sentence as title and hook.
+
+    Every output word is taken verbatim from this moment's transcript.
+    Punctuation, energy/emotion vocabulary and useful sentence length
+    help avoid titles taken from a bland opening.
+    """
     text = " ".join(w["word"] for w in win_words)
     sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
              if s.strip()]
-    punchy = next((s for s in sents
-                   if s.endswith("!") or s.endswith("?")), None)
-    title = punchy or (sents[0] if sents else "")
-    twords = title.split()
-    if len(twords) > 9:
-        title = " ".join(twords[:9])
-    title = title[:70].strip() or "Clip"
-    hook = " ".join(text.split()[:8])[:60].strip()
+    if not sents:
+        sents = [text.strip()] if text.strip() else []
+
+    def _sentence_score(sentence):
+        tokens = [_clean_word(t) for t in sentence.split()]
+        score = 4 if sentence.endswith("!") else (
+            3 if sentence.endswith("?") else 0)
+        score += 2 * min(3, sum(t in OFFLINE_ENERGY_WORDS for t in tokens))
+        score += 1.5 * min(2, sum(t in EMOTION_WORDS for t in tokens))
+        if 4 <= len(tokens) <= 18:
+            score += 1
+        return score
+
+    chosen = max(sents, key=_sentence_score) if sents else ""
+    twords = chosen.split()
+    title = " ".join(twords[:9])[:70].strip() or "Clip"
+    hook = " ".join(twords[:10])[:60].strip()
     return title, hook
 
 
@@ -3257,6 +3323,14 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
                 need -= grow_r
                 if need > 0:
                     s = max(ws, s - need)
+            if e - s < 5:
+                prev_content = _content_words(win_words)
+                continue
+            _candidate = {"start": s, "end": e}
+            _snap_moment_boundaries(
+                _candidate, win_words, min_duration=clip_min_s,
+                max_duration=clip_max_s)
+            s, e = _candidate["start"], _candidate["end"]
             if e - s < 5:
                 prev_content = _content_words(win_words)
                 continue

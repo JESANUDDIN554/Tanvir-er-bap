@@ -1,0 +1,58 @@
+"""Focused tests for transcript-grounded moment selection helpers."""
+
+import unittest
+
+import pipeline
+
+
+class MomentBoundaryTests(unittest.TestCase):
+    def test_snaps_mid_word_edges_to_nearby_word_edges(self):
+        moment = {"start": 1.42, "end": 4.61}
+        words = [
+            {"start": 1.0, "end": 1.5, "word": "hello"},
+            {"start": 1.7, "end": 2.0, "word": "there"},
+            {"start": 4.2, "end": 4.7, "word": "today"},
+        ]
+        pipeline._snap_moment_boundaries(moment, words, min_duration=2.0,
+                                         max_duration=4.0)
+        self.assertEqual(moment, {"start": 1.7, "end": 4.7})
+
+    def test_does_not_snap_when_duration_would_leave_requested_range(self):
+        moment = {"start": 1.42, "end": 2.1}
+        words = [
+            {"start": 1.0, "end": 1.5, "word": "hello"},
+            {"start": 1.7, "end": 2.0, "word": "there"},
+        ]
+        original = dict(moment)
+        pipeline._snap_moment_boundaries(moment, words, min_duration=2.0,
+                                         max_duration=3.0)
+        self.assertEqual(moment, original)
+
+    def test_does_not_move_edges_outside_tolerance(self):
+        moment = {"start": 1.42, "end": 4.61}
+        words = [
+            {"start": 0.0, "end": 0.5, "word": "far"},
+            {"start": 5.0, "end": 5.5, "word": "away"},
+        ]
+        pipeline._snap_moment_boundaries(moment, words, tolerance=0.2)
+        self.assertEqual(moment, {"start": 1.42, "end": 4.61})
+
+
+class ExtractiveHookTests(unittest.TestCase):
+    def test_prefers_energetic_punctuated_sentence(self):
+        words = [{"word": w} for w in
+                 "Today we are discussing a normal topic. Then everything suddenly exploded!".split()]
+        title, hook = pipeline._extract_title_hook(words)
+        self.assertIn("exploded", title.lower())
+        self.assertIn("exploded", hook.lower())
+
+    def test_hook_is_extractive(self):
+        words = [{"word": w} for w in "This is a surprising result!".split()]
+        title, hook = pipeline._extract_title_hook(words)
+        source = " ".join(w["word"] for w in words)
+        self.assertIn(title, source)
+        self.assertIn(hook, source)
+
+
+if __name__ == "__main__":
+    unittest.main()
