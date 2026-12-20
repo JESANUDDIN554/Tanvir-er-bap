@@ -50,8 +50,13 @@ class MomentWindowIndexTests(unittest.TestCase):
             {"start": 1.5, "end": 2.0, "word": "after"},
         ]
         starts = [w["start"] for w in words]
-        ends = [w["end"] for w in words]
-        got = pipeline._window_word_slice(words, starts, ends, 1.0, 1.5)
+        prefix_ends = []
+        latest = float("-inf")
+        for word in words:
+            latest = max(latest, word["end"])
+            prefix_ends.append(latest)
+        got = pipeline._window_word_slice(
+            words, starts, prefix_ends, 1.0, 1.5)
         self.assertEqual([w["word"] for w in got], ["inside"])
 
     def test_empty_and_full_range_windows(self):
@@ -60,12 +65,33 @@ class MomentWindowIndexTests(unittest.TestCase):
             {"start": 0.5, "end": 1.0, "word": "two"},
         ]
         starts = [w["start"] for w in words]
-        ends = [w["end"] for w in words]
+        prefix_ends = []
+        latest = float("-inf")
+        for word in words:
+            latest = max(latest, word["end"])
+            prefix_ends.append(latest)
         self.assertEqual(
-            pipeline._window_word_slice(words, starts, ends, 2.0, 3.0), [])
+            pipeline._window_word_slice(
+                words, starts, prefix_ends, 2.0, 3.0), [])
         self.assertEqual(
-            pipeline._window_word_slice(words, starts, ends, 0.0, 1.0),
-            words)
+            pipeline._window_word_slice(
+                words, starts, prefix_ends, 0.0, 1.0), words)
+
+    def test_overlapping_word_end_times_are_supported(self):
+        words = [
+            {"start": 0.0, "end": 3.0, "word": "long"},
+            {"start": 1.0, "end": 1.2, "word": "short"},
+            {"start": 2.0, "end": 2.5, "word": "later"},
+        ]
+        starts = [w["start"] for w in words]
+        prefix_ends = []
+        latest = float("-inf")
+        for word in words:
+            latest = max(latest, word["end"])
+            prefix_ends.append(latest)
+        got = pipeline._window_word_slice(
+            words, starts, prefix_ends, 2.0, 2.8)
+        self.assertEqual([w["word"] for w in got], ["long", "later"])
 
 
 class MomentRankingTests(unittest.TestCase):
