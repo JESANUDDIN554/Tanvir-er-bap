@@ -1,5 +1,7 @@
 """Tests for the one-pass MJPEG frame sampler parser."""
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 import pipeline
 
 
@@ -20,10 +22,8 @@ class MjpegFrameSplitTests(unittest.TestCase):
         self.assertEqual(pipeline._split_mjpeg_frames(b""), [])
 
     def test_sampler_uses_one_ffmpeg_process_for_all_frames(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
         payload = b"".join(
-            b"\\xff\\xd8frame" + bytes([i]) + b"\\xff\\xd9"
+            b"\xff\xd8frame" + bytes([i]) + b"\xff\xd9"
             for i in range(4))
         with patch("pipeline.subprocess.run",
                    return_value=SimpleNamespace(
