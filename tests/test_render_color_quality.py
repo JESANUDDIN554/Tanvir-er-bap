@@ -16,6 +16,14 @@ class AdaptiveColorGradeTests(unittest.TestCase):
         self.assertIn("brightness=-0.030", grade)
         self.assertIn("saturation=", grade)
 
+    def test_saturation_stays_near_neutral_for_natural_skin_tones(self):
+        for luma in (25, 55, 115, 180, 240):
+            grade = pipeline._color_grade_filter(luma=luma, contrast=35)
+            value = float(grade.split("saturation=", 1)[1])
+            self.assertGreaterEqual(value, 0.99)
+            self.assertLessEqual(value, 1.035)
+
+
     def test_invalid_measurements_fall_back_to_neutral_grade(self):
         self.assertEqual(pipeline._color_grade_filter("bad", None),
                          pipeline._color_grade_filter(115, 40))

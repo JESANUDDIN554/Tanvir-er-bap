@@ -2046,6 +2046,7 @@ function renderRenders(renders) {
         <div class="render-title">${escapeHtml(r.title)}
           <span class="mini-badge ${badgeClass(r.virality)}">${r.virality}</span></div>
       </div>
+      ${(r.quality || r.encoder) ? `<div class="render-export-meta">${r.quality ? `<span>${escapeHtml(r.quality)}</span>` : ""}${r.encoder ? `<span class="enc-badge ${String(r.encoder).toUpperCase() === "GPU" || /nvenc/i.test(String(r.encoder)) ? "gpu" : "cpu"}">${escapeHtml(/nvenc/i.test(String(r.encoder)) ? "GPU · NVENC" : String(r.encoder).toUpperCase() === "GPU" ? "GPU · NVENC" : "CPU")}</span>` : ""}</div>` : ""}
       <div class="path">${escapeHtml(r.path)}</div>
       <div class="render-actions">
         <button class="ghost-btn small prevBtn" data-i="${i}">Preview</button>

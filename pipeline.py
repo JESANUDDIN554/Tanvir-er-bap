@@ -359,10 +359,17 @@ def encode_args_for(preset, crf, force_cpu=False):
     if _encoder_choice(force_cpu) == "gpu":
         _ENC_TLS.attempted_gpu = True
         p, cq = _nvenc_for_pair(preset, crf)
+        # AQ + lookahead preserve fine texture and reduce block/banding
+        # artefacts in dark gradients. Keep the CPU path perceptually
+        # aligned with x264's own adaptive quantisation and lookahead.
         return ["-c:v", "h264_nvenc", "-preset", p, "-rc", "vbr",
-                "-cq", cq, "-b:v", "0", "-threads", th,
-                "-pix_fmt", "yuv420p"]
+                "-cq", cq, "-b:v", "0", "-rc-lookahead", "32",
+                "-spatial_aq", "1", "-temporal_aq", "1",
+                "-aq-strength", "8", "-bf", "3", "-g", "240",
+                "-threads", th, "-pix_fmt", "yuv420p"]
     return ["-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+            "-rc-lookahead", "40", "-aq-mode", "3", "-aq-strength", "1.0",
+            "-psy-rd", "1.0:0.15", "-bf", "3", "-g", "240",
             "-threads", th, "-pix_fmt", "yuv420p"]
 
 
@@ -397,7 +404,10 @@ def cpu_version_of(cmd):
         th = seg[seg.index("-threads") + 1] if "-threads" in seg else \
             str(render_thread_cap())
         x264 = ["-c:v", "libx264", "-preset", pair[0], "-crf", pair[1],
-                "-threads", th, "-pix_fmt", "yuv420p"]
+                "-rc-lookahead", "40", "-aq-mode", "3",
+                "-aq-strength", "1.0", "-psy-rd", "1.0:0.15",
+                "-bf", "3", "-g", "240", "-threads", th,
+                "-pix_fmt", "yuv420p"]
         return list(cmd[:i]) + x264 + list(cmd[j + 2:])
     except (ValueError, IndexError):
         return None
@@ -5322,7 +5332,12 @@ def _color_grade_filter(luma=115, contrast=40):
     brightness = max(-0.03, min(0.10, (115.0 - lum) * 0.0009))
     gamma = max(0.94, min(1.07, 1.0 + (115.0 - lum) * 0.00055))
     contrast_gain = 1.12 if contrast_value < 18 else 1.07
-    saturation = max(1.02, min(1.08, 1.08 - max(0.0, lum - 115.0) * 0.00035))
+    # Keep saturation very close to neutral: a restrained luminance-
+    # adaptive lift avoids washing out dark footage without pushing skin
+    # reds/oranges into the over-saturated look common to global grades.
+    saturation = max(0.99, min(1.035,
+                              1.015 + max(-40.0, min(40.0,
+                                                   115.0 - lum)) * 0.00025))
     return (f"eq=contrast={contrast_gain:.2f}:brightness={brightness:.3f}:"
             f"gamma={gamma:.3f}:saturation={saturation:.3f}")
 
@@ -5361,6 +5376,9 @@ def build_enhance_passes(src, out_path, plan, a, quality_tier="maximum",
         vf.append(_color_grade_filter(
             (a or {}).get("luma", 115),
             (a or {}).get("contrast", 40)))
+        # Gentle debanding after grading smooths quantised dark gradients
+        # without applying a global blur to ungraded source footage.
+        vf.append("gradfun=strength=0.8:radius=16")
     sh = plan.get("sharpen")
     if sh == "light":
         vf.append("unsharp=5:5:0.45:5:5:0.0")
@@ -7217,7 +7235,7 @@ def _sample_face_center(video_path, start, end, samples=5):
         return None
 
 
-def _measured_loudnorm_filter(stderr, target="loudnorm=I=-14:TP=-1:LRA=11"):
+def _measured_loudnorm_filter(stderr, target="loudnorm=I=-14:TP=-2:LRA=11"):
     """Build a measured two-pass loudnorm filter, or return None.
 
     FFmpeg emits N/A/-inf measurements for silent or extremely short
@@ -7264,7 +7282,9 @@ def _apply_audio_polish(clip_path, denoise=False):
     callers treat polish as best-effort and keep the unpolished clip.
     """
     pre = ["afftdn=nf=-25"] if denoise else []
-    target = "loudnorm=I=-14:TP=-1:LRA=11"
+    # Keep 1 dB of extra true-peak headroom for AAC re-encoding so
+    # inter-sample peaks are less likely to clip after the audio pass.
+    target = "loudnorm=I=-14:TP=-2:LRA=11"
     loud = target
     try:
         r = subprocess.run(

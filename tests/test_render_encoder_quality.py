@@ -22,6 +22,10 @@ class EncoderFallbackQualityTests(unittest.TestCase):
             args = pipeline.encode_args_for("slow", "16")
         self.assertIn("h264_nvenc", args)
         self.assertNotIn("libx264", args)
+        self.assertIn("-spatial_aq", args)
+        self.assertIn("-temporal_aq", args)
+        self.assertIn("-rc-lookahead", args)
+        self.assertIn("-bf", args)
 
     def test_force_cpu_preserves_cpu_quality_path(self):
         with patch.object(pipeline, "_probe_nvenc",
@@ -30,6 +34,9 @@ class EncoderFallbackQualityTests(unittest.TestCase):
         self.assertIn("libx264", args)
         self.assertIn("slow", args)
         self.assertIn("16", args)
+        self.assertIn("-aq-mode", args)
+        self.assertIn("-psy-rd", args)
+        self.assertIn("-rc-lookahead", args)
 
     def test_failed_nvenc_restarts_same_encode_on_cpu(self):
         gpu_cmd = ["ffmpeg", "-i", "input.mp4", "-c:v", "h264_nvenc",
@@ -45,7 +52,12 @@ class EncoderFallbackQualityTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         cpu_cmd = run.call_args_list[1].args[0]
         self.assertIn("libx264", cpu_cmd)
+        self.assertIn("-aq-mode", cpu_cmd)
+        self.assertIn("-psy-rd", cpu_cmd)
         self.assertNotIn("h264_nvenc", cpu_cmd)
+        self.assertIn("-aq-mode", cpu_cmd)
+        self.assertIn("-rc-lookahead", cpu_cmd)
+        self.assertIn("-bf", cpu_cmd)
         self.assertTrue(pipeline.last_render_encoder()["fell_back"])
 
     def test_cpu_rewrite_preserves_filter_and_output(self):

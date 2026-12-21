@@ -2,7 +2,7 @@ name: Render quality regression tests
 
 on:
   push:
-    branches: [claude-upgrade]
+    branches: [codex-rendering]
     paths:
       - "pipeline.py"
       - "facetrack.py"

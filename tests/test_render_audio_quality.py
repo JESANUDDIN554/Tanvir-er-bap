@@ -13,6 +13,14 @@ class MeasuredLoudnormTests(unittest.TestCase):
         self.assertIn("measured_TP=-2.0", result)
         self.assertIn("linear=true", result)
 
+    def test_default_target_leaves_aac_true_peak_headroom(self):
+        stderr = '{"input_i":"-20.0","input_tp":"-3.0",' \
+                 '"input_lra":"5.0","input_thresh":"-30.0",' \
+                 '"target_offset":"1.0"}'
+        result = pipeline._measured_loudnorm_filter(stderr)
+        self.assertTrue(result.startswith("loudnorm=I=-14:TP=-2:LRA=11"))
+
+
     def test_silent_measurements_fall_back_to_single_pass(self):
         stderr = '{"input_i":"-inf","input_tp":"-inf",' \
                  '"input_lra":"0.0","input_thresh":"-inf",' \
