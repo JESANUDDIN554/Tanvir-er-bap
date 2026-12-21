@@ -2088,7 +2088,8 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     # re-ranks them (fail-silent - its verdicts only ever ADD
     # fields; a failed pass leaves the Stage-1 order in place).
     if vision_on and picked:
-        _vision_pass(picked, video_path, progress_cb)
+        _vision_pass(picked, video_path, progress_cb,
+                     category=category)
         if any("final_score" in m for m in picked):
             picked.sort(
                 key=lambda m: m.get(
@@ -2896,6 +2897,33 @@ def _split_mjpeg_frames(data):
     return frames
 
 
+def _vision_prompt_for_category(category, n, title):
+    """Build a visual rubric that matches the selected content category."""
+    key, info = category_info(category)
+    if key == "bodycam":
+        return _VISION_PROMPT.format(n=n, title=str(title)[:60])
+    label = info.get("label", "General")
+    focus = info.get("focus") or (
+        "Prioritise visible action, clear human reactions, meaningful "
+        "scene changes and visually understandable story beats.")
+    return (
+        "You are the vision checker for a short-form video editor. "
+        f"The {n} images are frames sampled in order across one "
+        f"candidate moment from {label} content (title: "
+        f"\\"{str(title)[:60]}\\"). Focus: {focus} "
+        "Judge only what is visible in the frames; do not infer events "
+        "or facts that are not shown. Score visual_strength from 0 to "
+        "100: 90+ is a highly compelling visual moment, 50 is ordinary "
+        "on-topic activity, under 25 is visually inactive or unclear. "
+        "Near-identical frames, title cards, static text screens and "
+        "outros should score low. best_frame_index is the 0-based index "
+        "of the single most visually compelling frame. Reply with only "
+        "this JSON object: "
+        "{{\\"visual_strength\\": 0, \\"best_frame_index\\": 0, "
+        "\\"reason\\": \\"at most 12 words\\"}}"
+    )
+
+
 def sample_frame_jpegs(video_path, start, end, count=4, width=640):
     """[(t_seconds, base64 JPEG)] sampled in one ffmpeg decode pass."""
     import base64
@@ -2935,7 +2963,8 @@ def sample_frame_jpegs(video_path, start, end, count=4, width=640):
         return []
 
 
-def _vision_pass(moments, video_path, progress_cb=None):
+def _vision_pass(moments, video_path, progress_cb=None,
+                 category="general"):
     """Run the Vision Brain over the finalist moments in place:
     attaches vision_score / vision / vision_best_frame_t /
     final_score where the model answered. Never raises; two
@@ -2959,8 +2988,8 @@ def _vision_pass(moments, video_path, progress_cb=None):
                                             m["end"], count=4)
                 if not frames:
                     continue
-                prompt = _VISION_PROMPT.format(
-                    n=len(frames), title=str(m.get("title", ""))[:60])
+                prompt = _vision_prompt_for_category(
+                    category, len(frames), m.get("title", ""))
                 reply = local_ai.vision_chat(
                     [b for _t, b in frames], prompt)
                 data = local_ai.extract_json(reply)
