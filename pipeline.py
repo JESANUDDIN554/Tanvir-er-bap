@@ -6535,6 +6535,42 @@ def _sample_face_center(video_path, start, end, samples=5):
         return None
 
 
+def _measured_loudnorm_filter(stderr, target="loudnorm=I=-14:TP=-1:LRA=11"):
+    """Build a measured two-pass loudnorm filter, or return None.
+
+    FFmpeg emits N/A/-inf measurements for silent or extremely short
+    inputs. Those values are not valid measured_* options; use the
+    single-pass filter instead of constructing a command that fails.
+    """
+    raw = str(stderr or "")
+    end = raw.rfind("}")
+    start = raw.rfind("{", 0, end + 1)
+    if start < 0 or end <= start:
+        return None
+    try:
+        values = json.loads(raw[start:end + 1])
+        names = ("input_i", "input_tp", "input_lra",
+                 "input_thresh", "target_offset")
+        numbers = {}
+        for name in names:
+            value = float(values[name])
+            if not __import__("math").isfinite(value):
+                return None
+            numbers[name] = value
+        # FFmpeg's linear mode is only valid when the requested loudness
+        # range can be reached without violating the true-peak ceiling.
+        if numbers["input_lra"] <= 0:
+            return None
+        return (target
+                + f":measured_I={numbers['input_i']}"
+                + f":measured_TP={numbers['input_tp']}"
+                + f":measured_LRA={numbers['input_lra']}"
+                + f":measured_thresh={numbers['input_thresh']}"
+                + f":offset={numbers['target_offset']}:linear=true")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def _apply_audio_polish(clip_path, denoise=False):
     """Post-pass: loudness-normalise a rendered clip to the social
     platform target (-14 LUFS integrated, -1 dBTP, LRA 11), with an
@@ -6555,14 +6591,8 @@ def _apply_audio_polish(clip_path, denoise=False):
              "-f", "null", "-"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             text=True)
-        tail = r.stderr[r.stderr.rfind("{"):]
-        vals = json.loads(tail[:tail.rfind("}") + 1])
-        loud = (target
-                + f":measured_I={vals['input_i']}"
-                + f":measured_TP={vals['input_tp']}"
-                + f":measured_LRA={vals['input_lra']}"
-                + f":measured_thresh={vals['input_thresh']}"
-                + f":offset={vals['target_offset']}:linear=true")
+        if r.returncode == 0:
+            loud = _measured_loudnorm_filter(r.stderr, target) or target
     except Exception:  # noqa: BLE001 - fall back to single-pass
         loud = target
     tmp = clip_path + ".polish.mp4"
