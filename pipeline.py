@@ -2190,19 +2190,25 @@ def _window_components(win_words, prev_content, win_dur, lexicon=None):
                 for w in win_words)
     punct_score = min(100, punct * 25)
 
-    energy_hits = [w["word"].strip(",.!?;:") for w in win_words
-                   if _clean_word(w["word"]) in OFFLINE_ENERGY_WORDS]
+    # Normalize each transcript token once. Candidate scoring invokes
+    # this routine many times over overlapping windows, so reusing the
+    # cleaned tokens avoids repeated regex/punctuation work per word.
+    cleaned = [_clean_word(w["word"]) for w in win_words]
+    energy_hits = [w["word"].strip(",.!?;:")
+                   for w, token in zip(win_words, cleaned)
+                   if token in OFFLINE_ENERGY_WORDS]
     energy_score = min(100, len(energy_hits) * 22)
 
     lex_hits = []
     if lexicon:
         lex_hits = [w["word"].strip(",.!?;:")
-                    for w in win_words
-                    if _clean_word(w["word"]) in lexicon]
+                    for w, token in zip(win_words, cleaned)
+                    if token in lexicon]
     lex_score = min(100, len(lex_hits) * 20)
 
-    emo_hits = [w["word"].strip(",.!?;:") for w in win_words
-                if _clean_word(w["word"]) in EMOTION_WORDS]
+    emo_hits = [w["word"].strip(",.!?;:")
+                for w, token in zip(win_words, cleaned)
+                if token in EMOTION_WORDS]
     emo_score = min(100, len(emo_hits) * 20)
 
     caps = sum(1 for w in win_words
@@ -2221,7 +2227,8 @@ def _window_components(win_words, prev_content, win_dur, lexicon=None):
     confidence_score = (100.0 * sum(probabilities) / len(probabilities)
                         if probabilities else 100.0)
 
-    content = _content_words(win_words)
+    content = {token for token in cleaned
+               if len(token) > 2 and token not in _OFFLINE_STOPWORDS}
     if prev_content and content:
         union = content | prev_content
         jaccard = len(content & prev_content) / len(union) if union else 0
