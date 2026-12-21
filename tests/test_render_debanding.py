@@ -13,7 +13,8 @@ class RenderDebandingTests(unittest.TestCase):
             passes = pipeline.build_enhance_passes(
                 "in.mp4", "out.mp4", plan,
                 {"w": 1920, "h": 1080, "luma": 70, "contrast": 30})
-        return passes[-1]["cmd"][passes[-1]["cmd"].index("-vf") + 1]
+        cmd = passes[-1]["cmd"]
+        return cmd[cmd.index("-vf") + 1] if "-vf" in cmd else ""
 
     def test_debanding_follows_adaptive_grade(self):
         chain = self._filter_chain(True)
