@@ -6590,7 +6590,7 @@ def _sample_face_center(video_path, start, end, samples=5):
         return None
 
 
-def _measured_loudnorm_filter(stderr, target="loudnorm=I=-14:TP=-1:LRA=11"):
+def _measured_loudnorm_filter(stderr, target="loudnorm=I=-14:TP=-2:LRA=11"):
     """Build a measured two-pass loudnorm filter, or return None.
 
     FFmpeg emits N/A/-inf measurements for silent or extremely short
@@ -6637,7 +6637,9 @@ def _apply_audio_polish(clip_path, denoise=False):
     callers treat polish as best-effort and keep the unpolished clip.
     """
     pre = ["afftdn=nf=-25"] if denoise else []
-    target = "loudnorm=I=-14:TP=-1:LRA=11"
+    # Keep 1 dB of extra true-peak headroom for AAC re-encoding so
+    # inter-sample peaks are less likely to clip after the audio pass.
+    target = "loudnorm=I=-14:TP=-2:LRA=11"
     loud = target
     try:
         r = subprocess.run(
