@@ -1975,6 +1975,7 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
         progress_cb(2, "Starting Built-in AI")
     local_ai.ensure_server(progress_cb)
 
+    word_starts, word_prefix_max_ends = _build_word_window_index(words)
     chunks = _local_transcript_chunks(words)
     moments = []
     for i, cwords in enumerate(chunks):
@@ -2038,8 +2039,9 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     prev_content = set()
     moment_content = {}
     for m in sorted(moments, key=lambda x: x["start"]):
-        ww = [w for w in words
-              if w["end"] > m["start"] and w["start"] < m["end"]]
+        ww = _window_word_slice(
+            words, word_starts, word_prefix_max_ends,
+            m["start"], m["end"])
         # Reuse this exact transcript slice during duplicate filtering;
         # avoid a second full-word scan for every candidate moment.
         moment_content[id(m)] = _content_words(ww)
@@ -2103,8 +2105,9 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     # stay the model's), they never replace or invent them.
     prev_content = set()
     for m in sorted(picked, key=lambda x: x["start"]):
-        ww = [w for w in words
-              if w["end"] > m["start"] and w["start"] < m["end"]]
+        ww = _window_word_slice(
+            words, word_starts, word_prefix_max_ends,
+            m["start"], m["end"])
         m["signals"] = window_signals(ww, prev_content,
                                       m["end"] - m["start"])
         _attach_subscores(
@@ -2112,7 +2115,7 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             category=category,
             audio_level=_window_audio_level(audio_profile,
                                             m["start"], m["end"]))
-        prev_content = _content_words(ww)
+        prev_content = moment_content.get(id(m), _content_words(ww))
     for m in picked:
         m.pop("_selection_score", None)
     if progress_cb:
@@ -3653,6 +3656,17 @@ def _window_word_slice(words, starts, prefix_max_ends,
     left = bisect_right(prefix_max_ends, window_start)
     right = bisect_left(starts, window_end)
     return [w for w in words[left:right] if w["end"] > window_start]
+
+
+def _build_word_window_index(words):
+    """Build chronological starts and prefix-max ends for fast window slices."""
+    starts = [w["start"] for w in words]
+    prefix_max_ends = []
+    latest_end = float("-inf")
+    for word in words:
+        latest_end = max(latest_end, word["end"])
+        prefix_max_ends.append(latest_end)
+    return starts, prefix_max_ends
 
 
 def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
