@@ -5118,6 +5118,22 @@ def normalize_caption_params(params=None, style_name=None):
     return eff
 
 
+def _karaoke_duration_cs(start_s, end_s):
+    """ASS karaoke duration in centiseconds, rounded to nearest tick.
+
+    Truncating every word independently systematically shortens lines;
+    rounding keeps the word-by-word highlight closer to the ASR timing.
+    Invalid or zero-length words still receive the minimum visible tick.
+    """
+    try:
+        duration = float(end_s) - float(start_s)
+        if not __import__("math").isfinite(duration):
+            return 1
+    except (TypeError, ValueError, OverflowError):
+        return 1
+    return max(1, int(round(max(0.0, duration) * 100)))
+
+
 def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
               res=(1080, 1920), emojis=False, highlight=False,
               speaker_colors=None, hook_overlay=True, cta_text=None,
@@ -5395,7 +5411,7 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
         for line in ([] if no_captions else _group_lines(win)):
             parts = []
             for w in line:
-                cs = max(1, int((w["end"] - w["start"]) * 100))
+                cs = _karaoke_duration_cs(w["start"], w["end"])
                 txt = _esc(w["word"])
                 if spk_cols is not None:
                     # speaker colors win over highlight - that IS the feature
