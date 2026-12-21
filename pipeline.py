@@ -1210,10 +1210,12 @@ def _segment_word_dicts(seg):
                 continue
             record = {"start": start, "end": end, "word": token}
             try:
-                probability = float(getattr(word, "probability", 1.0))
-                if math.isfinite(probability):
-                    record["probability"] = max(
-                        0.0, min(1.0, probability))
+                raw_probability = getattr(word, "probability", None)
+                if raw_probability is not None:
+                    probability = float(raw_probability)
+                    if math.isfinite(probability):
+                        record["probability"] = max(
+                            0.0, min(1.0, probability))
             except (TypeError, ValueError, OverflowError):
                 pass
             out.append(record)
@@ -1266,9 +1268,12 @@ def _bound_transcribed_words(words, audio_dur):
             continue
         record = {"start": start, "end": end, "word": token}
         try:
-            probability = float(item.get("probability", 1.0))
-            if math.isfinite(probability):
-                record["probability"] = max(0.0, min(1.0, probability))
+            raw_probability = item.get("probability")
+            if raw_probability is not None:
+                probability = float(raw_probability)
+                if math.isfinite(probability):
+                    record["probability"] = max(
+                        0.0, min(1.0, probability))
         except (TypeError, ValueError, OverflowError):
             pass
         bounded.append(record)
