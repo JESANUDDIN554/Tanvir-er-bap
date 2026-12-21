@@ -3163,8 +3163,7 @@ def _subscores(win_words, prev_content, win_dur, category="general",
     def _hits(hits, n=3):
         return ", ".join(sorted(set(hits))[:n])
 
-    hook_bits = [f"first-seconds opening quality "
-                 f"{_opening_quality(win_words)}/100"]
+    hook_bits = [f"first-seconds opening quality {opening}/100"]
     if c["punct"]:
         hook_bits.append(f"{c['punct']} question/exclamation marks")
     if c["energy_hits"]:
