@@ -2919,8 +2919,8 @@ def _vision_prompt_for_category(category, n, title):
         "outros should score low. best_frame_index is the 0-based index "
         "of the single most visually compelling frame. Reply with only "
         "this JSON object: "
-        "{\\"visual_strength\\": 0, \\"best_frame_index\\": 0, "
-        "\\"reason\\": \\"at most 12 words\\"}"
+        '{"visual_strength": 0, "best_frame_index": 0, '
+        '"reason": "at most 12 words"}'
     )
 
 
