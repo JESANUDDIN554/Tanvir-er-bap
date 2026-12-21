@@ -2847,31 +2847,59 @@ _VISION_PROMPT = (
     "\"reason\": \"at most 12 words\"}}")
 
 
+def _split_mjpeg_frames(data):
+    """Split concatenated MJPEG output into complete JPEG byte strings."""
+    frames = []
+    cursor = 0
+    while data:
+        start = data.find(b"\\xff\\xd8", cursor)
+        if start < 0:
+            break
+        end = data.find(b"\\xff\\xd9", start + 2)
+        if end < 0:
+            break
+        frames.append(data[start:end + 2])
+        cursor = end + 2
+    return frames
+
+
 def sample_frame_jpegs(video_path, start, end, count=4, width=640):
-    """[(t_seconds, base64 JPEG)] sampled inside [start, end] via
-    ffmpeg; [] on any failure."""
+    """[(t_seconds, base64 JPEG)] sampled in one ffmpeg decode pass."""
     import base64
-    if count == 4:
-        fracs = _VISION_FRAME_FRACS
-    else:
-        fracs = tuple((i + 1) / (count + 1) for i in range(count))
-    out = []
-    for f in fracs:
-        t = start + f * (end - start)
-        try:
-            r = subprocess.run(
-                ["ffmpeg", "-v", "error", "-ss", f"{t:.2f}",
-                 "-i", str(video_path), "-frames:v", "1",
-                 "-vf", f"scale='min({width},iw)':-2",
-                 "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=30)
-            if r.returncode == 0 and r.stdout:
-                out.append((t, base64.b64encode(
-                    r.stdout).decode("ascii")))
-        except Exception:  # noqa: BLE001 - a missing frame is fine
-            continue
-    return out
+    try:
+        start, end = float(start), float(end)
+        count, width = int(count), int(width)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    duration = end - start
+    if (not math.isfinite(start) or not math.isfinite(end)
+            or duration <= 0 or count <= 0 or width <= 0):
+        return []
+    # One ffmpeg process decodes all requested frames. Starting half an
+    # output interval into the window yields evenly spaced interior
+    # samples and avoids four independent seek/decode startups per clip.
+    step = duration / count
+    first_t = start + step * 0.5
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{first_t:.3f}",
+             "-i", str(video_path), "-t", f"{duration:.3f}",
+             "-frames:v", str(count),
+             "-vf", f"fps={count / duration:.8f},"
+                    f"scale='min({width},iw)':-2",
+             "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30)
+        if r.returncode != 0 or not r.stdout:
+            return []
+        frames = _split_mjpeg_frames(r.stdout)
+        return [
+            (start + step * (i + 0.5),
+             base64.b64encode(frame).decode("ascii"))
+            for i, frame in enumerate(frames[:count])
+        ]
+    except Exception:  # noqa: BLE001 - a missing frame is fine
+        return []
 
 
 def _vision_pass(moments, video_path, progress_cb=None):
