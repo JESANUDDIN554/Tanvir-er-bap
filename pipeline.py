@@ -2090,7 +2090,9 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             union = content | prior_content
             similarity = (len(content & prior_content) / len(union)
                           if union else 0.0)
-            if _moment_windows_duplicate(overlap_ratio, similarity):
+            if _moment_windows_duplicate(
+                    overlap_ratio, similarity,
+                    len(content), len(prior_content)):
                 duplicate = True
                 break
         if not duplicate:
@@ -2187,9 +2189,19 @@ def _content_words(win_words):
     return content
 
 
-def _moment_windows_duplicate(overlap_ratio, similarity):
-    """Whether two candidate moments are redundant in time or content."""
-    return (overlap_ratio > 0.30
+def _moment_windows_duplicate(overlap_ratio, similarity,
+                             content_size=0, prior_content_size=0):
+    """Whether two candidate moments are redundant in time or content.
+
+    Strongly identical, substantial transcript signatures are duplicates
+    even when the same spoken material reappears at a distant timestamp.
+    Short signatures still require temporal overlap to avoid suppressing
+    unrelated clips that happen to share a few common words.
+    """
+    substantial_repeat = (
+        min(content_size, prior_content_size) >= 5
+        and similarity >= 0.92)
+    return (overlap_ratio > 0.30 or substantial_repeat
             or (similarity >= 0.78 and overlap_ratio > 0.08))
 
 
@@ -3838,7 +3850,9 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             union = content | prior_content
             similarity = (len(content & prior_content) / len(union)
                           if union else 0.0)
-            if _moment_windows_duplicate(overlap_ratio, similarity):
+            if _moment_windows_duplicate(
+                    overlap_ratio, similarity,
+                    len(content), len(prior_content)):
                 duplicate = True
                 break
         if not duplicate:
