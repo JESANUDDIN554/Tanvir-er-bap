@@ -3356,6 +3356,12 @@ def _context_quality(win_words):
             "he", "she", "it", "they", "this", "that", "these",
             "those", "we", "you"}:
         score -= 8
+    first_tokens = [_clean_word(w.get("word", ""))
+                    for w in win_words[:2]]
+    if first.rstrip(",.!?;:") in FILLERS:
+        score -= 12
+    if len(first_tokens) >= 2 and tuple(first_tokens) in FILLER_PHRASES:
+        score -= 10
     if last.endswith((".", "!", "?")):
         score += 20
     elif last.endswith((",", ";", ":")):
