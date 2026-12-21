@@ -3253,8 +3253,8 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
         "emotion": sub["emotion"],
         "story": sub["story"],
     }
-    sub["context"] = _context_quality(win_words)
-    sub["ending"] = _ending_quality(win_words)
+    # _subscores already measured these once for candidate ranking;
+    # reuse them here instead of repeating the same transcript scans.
     moment["scores"]["context"] = sub["context"]
     moment["scores"]["ending"] = sub["ending"]
     if "confidence" in sub:
