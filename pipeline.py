@@ -3542,11 +3542,20 @@ def _opening_quality(win_words, horizon_s=5.0):
     tokens = [_clean_word(w.get("word", "")) for w in opening]
     energy = sum(t in OFFLINE_ENERGY_WORDS for t in tokens)
     emotion = sum(t in EMOTION_WORDS for t in tokens)
+    curiosity_words = {
+        "why", "how", "what", "watch", "wait", "look", "listen",
+        "imagine", "guess", "secret", "truth", "never", "actually",
+        "finally", "surprise", "revealed", "reason", "believe",
+    }
+    curiosity = sum(t in curiosity_words for t in tokens)
     punctuation = sum(str(w.get("word", "")).count("?")
                       + str(w.get("word", "")).count("!")
                       for w in opening)
     score = 35 + min(30, energy * 10) + min(15, emotion * 5)
-    score += min(20, punctuation * 10)
+    score += min(20, punctuation * 10) + min(20, curiosity * 5)
+    if tokens and tokens[0] in {"wait", "look", "listen", "watch",
+                                "imagine", "guess", "stop"}:
+        score += 5
     if len(opening) <= 9:
         score += 5
     return int(max(0, min(100, score)))
