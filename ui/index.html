@@ -567,9 +567,25 @@
       <div class="skeleton-card"><div class="sk sk-title"></div><div class="sk sk-line"></div><div class="sk sk-line short"></div></div>
       <div class="skeleton-card"><div class="sk sk-title"></div><div class="sk sk-line"></div><div class="sk sk-line short"></div></div>
     </div>
-    <div class="row-between hidden" id="momentsBar" style="margin-top:14px">
-      <span class="stage" id="momentsCount"></span>
-      <button id="sortBtn" class="ghost-btn small">Sort: virality ↓</button>
+    <div class="moments-toolbar hidden" id="momentsBar">
+      <div class="moments-toolbar-top">
+        <div class="moments-counts">
+          <span class="stage" id="momentsCount"></span>
+          <span class="moments-selected" id="momentsSelection">All selected</span>
+        </div>
+        <button id="sortBtn" class="ghost-btn small" type="button">Sort: virality ↓</button>
+      </div>
+      <div class="moments-toolbar-tools">
+        <label class="moment-search-wrap" for="momentSearch">
+          <span aria-hidden="true">⌕</span>
+          <input id="momentSearch" type="search" class="input moment-search"
+                 placeholder="Search titles, hooks and reasons…" autocomplete="off">
+        </label>
+        <div class="moment-bulk-actions">
+          <button id="selectVisibleBtn" class="ghost-btn small" type="button">Select visible</button>
+          <button id="clearVisibleBtn" class="ghost-btn small" type="button">Clear visible</button>
+        </div>
+      </div>
     </div>
     <div id="moments"></div>
     <div id="timelineWrap" class="hidden" style="margin-top:18px">

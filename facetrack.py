@@ -9,6 +9,7 @@ to plain center crop if nothing is available. All code is original,
 written for this project.
 """
 
+import math
 import os
 
 import numpy as np
@@ -170,6 +171,33 @@ def smooth_trajectory(samples, src_w, crop_w, max_gap_s=2.5):
     """
     if not samples:
         return []
+    # OpenCV/model outputs should be finite and chronological, but a
+    # corrupt frame or backend hiccup can yield NaN/inf coordinates.
+    # Sanitize before NumPy smoothing so one bad detection cannot poison
+    # the whole crop path or make int(NaN) crash a render.
+    clean = []
+    last_t = None
+    for item in samples:
+        try:
+            t, cx = item
+            t = float(t)
+            if not math.isfinite(t):
+                continue
+            if last_t is not None and t <= last_t:
+                continue
+            if cx is not None:
+                cx = float(cx)
+                if not math.isfinite(cx):
+                    cx = None
+                else:
+                    cx = max(0.0, min(float(src_w), cx))
+            clean.append((t, cx))
+            last_t = t
+        except (TypeError, ValueError, OverflowError):
+            continue
+    if not clean:
+        return []
+    samples = clean
     center_left = (src_w - crop_w) / 2.0
 
     # 1. fill gaps (drift points are marked: no subject is visible,

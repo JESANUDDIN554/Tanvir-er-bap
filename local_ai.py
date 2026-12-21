@@ -173,6 +173,16 @@ MODEL_PROFILES = {
 _AUTO_LIGHT_MAX_RAM = 10 * 1024 ** 3
 
 
+def _inference_threads(cpu_count=None):
+    """Avoid oversubscribing small desktops during local inference."""
+    count = os.cpu_count() if cpu_count is None else cpu_count
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        count = 4
+    return max(1, min(count or 4, 8))
+
+
 def total_ram_bytes():
     """Total physical RAM, or None when it cannot be probed.
     Mirrors ai_components._ram_bytes (ctypes on Windows, sysconf
@@ -767,6 +777,9 @@ def ensure_vision_server(progress_cb=None):
     Raises RuntimeError with a plain reason on any failure."""
     if not vision_ready():
         raise RuntimeError("the Vision Brain is not downloaded yet")
+    # Vision must not stop the shared text server during an active request.
+    if ai_busy():
+        raise RuntimeError("Built-in AI is busy; retry the optional vision pass")
     with _vision_lock:
         if _vision_alive():
             return f"http://127.0.0.1:{_vision_server['port']}"
@@ -781,7 +794,9 @@ def ensure_vision_server(progress_cb=None):
                         (8192, ["-ngl", "20"]),
                         (4096, [])]
         else:
-            attempts = [(8192, []), (4096, [])]
+            # Vision weights and projector consume several GB; keep CPU
+            # hosts on a smaller context first to protect desktop RAM.
+            attempts = [(4096, []), (2048, [])]
         last_err = None
         for ctx, extra in attempts:
             try:
@@ -806,7 +821,7 @@ def _launch_vision_server(binary, progress_cb=None, extra_args=(),
     cmd = [binary, "-m", vision_model_path(),
            "--mmproj", vision_mmproj_path(),
            "--host", "127.0.0.1", "--port", str(port),
-           "-t", str(os.cpu_count() or 4)]
+           "-t", str(_inference_threads())]
     if ctx:
         cmd += ["-c", str(ctx)]
     cmd += [str(a) for a in extra_args]
@@ -2045,23 +2060,14 @@ def _launch_server(binary, progress_cb=None, extra_args=(), ctx=None):
                        "5 minutes. " + _server_log_tail()[-400:])
 
 
-def _launch_attempts(is_gpu):
-    """(ctx, extra_args) footprints to try, richest first.
+def _launch_attempts(is_gpu, ram_bytes=None):
+    """Return llama.cpp memory footprints, richest first.
 
-    The pre-ladder command line pinned -ngl 99 and -c 32768: on a
-    graphics card smaller than the ~9 GB model (an 8 GB RTX 5060,
-    say) the engine died at create_context, and because BOTH values
-    were set explicitly, llama.cpp's own --fit (on by default in
-    the pinned build) was not allowed to shrink either of them.
-    GPU attempt 1 therefore sets neither: --fit sizes the offload
-    and the context to the card it actually finds. The later
-    attempts are deterministic partial offloads, then leaner
-    contexts with a quantised KV cache. CPU attempts step the
-    context down for small-RAM machines. Every prompt the app
-    sends is bounded (posting text is truncated to 6000 chars;
-    detection windows are transcript segments) and chat asks for
-    at most 4096 output tokens, so even the leanest 4096 context
-    stays usable, just slower and shorter-sighted."""
+    GPU mode delegates fitting to llama.cpp before partial-offload
+    fallbacks. On CPU hosts with <=16 GiB RAM, start at 8K context:
+    the 14B weights leave less headroom for KV cache and Windows.
+    ram_bytes is injectable for hardware-free tests.
+    """
     if is_gpu:
         return [
             (16384, ["--fit", "on"]),
@@ -2069,13 +2075,20 @@ def _launch_attempts(is_gpu):
             (8192, ["-ngl", "12", "-ctk", "q8_0", "-ctv", "q8_0",
                     "--flash-attn", "on"]),
         ]
+    if ram_bytes is None:
+        ram_bytes = total_ram_bytes()
+    if ram_bytes is not None and ram_bytes <= 16 * 1024 ** 3:
+        return [
+            (8192, ["-ctk", "q8_0", "-ctv", "q8_0",
+                    "--flash-attn", "on"]),
+            (4096, []),
+        ]
     return [
         (16384, []),
         (8192, ["-ctk", "q8_0", "-ctv", "q8_0",
                 "--flash-attn", "on"]),
         (4096, []),
     ]
-
 
 def ensure_server(progress_cb=None):
     """Start llama-server (once) and wait until it answers health checks.

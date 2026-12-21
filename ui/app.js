@@ -1312,6 +1312,18 @@ $("findInput").addEventListener("keydown", (e) => {
 
 /* ---------------- moments list ---------------- */
 function badgeClass(v) { return v >= 80 ? "" : v >= 60 ? "mid" : "low"; }
+function momentQualitySummary(m) {
+  const scores = (m && m.scores) || {};
+  return ["context", "ending"].map((key) => {
+    const numeric = Number(scores[key]);
+    const available = scores[key] !== undefined && scores[key] !== null
+      && Number.isFinite(numeric);
+    const value = available ? Math.max(0, Math.min(100, numeric)) : null;
+    const level = value === null ? "unrated" : value >= 80 ? "" : value >= 60 ? "mid" : "low";
+    const label = key === "context" ? "Context" : "Ending";
+    return `<span class="moment-quality ${level}" aria-label="${label} quality ${value === null ? "not rated" : value + " out of 100"}"><span>${label}</span><b>${value === null ? "—" : value}</b></span>`;
+  }).join("");
+}
 /* Score-explanation chips: measured transcript signals behind a
    moment's scores (pace / energy / hooks / novelty + penalties). */
 function sigChips(m) {
@@ -1336,12 +1348,27 @@ function scoreBars(m) {
     + bar("Flow", m.flow_score ?? m.virality)
     + bar("Value", m.value_score ?? m.virality);
   const rs = m.score_reasons || {};
-  const sbar = (label, v, why) =>
-    `<div class="vrow" title="${escapeHtml(why || "")}"><span>${label}</span>
-    <div class="vbar"><div class="vfill ${v >= 80 ? "" : v >= 60 ? "mid" : "low"}" data-w="${v}" style="width:0%"></div></div>
-    <b>${v}</b></div>`;
-  return sbar("Hook", s.hook, rs.hook) + sbar("Keep", s.retention, rs.retention)
-    + sbar("Emot", s.emotion, rs.emotion) + sbar("Story", s.story, rs.story);
+  const sbar = (label, value, why) => {
+    const numeric = Number(value);
+    const score = Number.isFinite(numeric)
+      ? Math.max(0, Math.min(100, numeric)) : 0;
+    const level = score >= 80 ? "" : score >= 60 ? "mid" : "low";
+    return `<div class="vrow" title="${escapeHtml(why || "")}">
+      <span>${label}</span>
+      <div class="vbar" role="meter" aria-label="${label} quality"
+        aria-valuemin="0" aria-valuemax="100" aria-valuenow="${score}">
+        <div class="vfill ${level}" data-w="${score}" style="width:0%"></div>
+      </div>
+      <b>${score}</b></div>`;
+  };
+  return sbar("Hook", s.hook, rs.hook) + sbar("Retention", s.retention, rs.retention)
+    + sbar("Emotion", s.emotion, rs.emotion) + sbar("Story", s.story, rs.story)
+    + (Number.isFinite(Number(s.context))
+      ? sbar("Context", s.context, rs.context) : "")
+    + (Number.isFinite(Number(s.ending))
+      ? sbar("Ending", s.ending, rs.ending) : "")
+    + (Number.isFinite(Number(s.confidence))
+      ? sbar("ASR confidence", s.confidence, rs.confidence) : "");
 }
 function platformTag(m) {
   const p = m && m.platform;
@@ -1361,7 +1388,8 @@ function visualLine(m) {
     if (typeof v.face === "number") parts.push("face " + v.face);
     if (typeof v.loudness === "number") parts.push("loud " + v.loudness);
     if (typeof v.cuts === "number") parts.push("cuts " + v.cuts);
-    out += `<div class="moment-visual" title="Measured from the picture itself: frame motion, faces on screen, loudness and scene cuts">👁 Visual <b>${m.visual_score}</b>` +
+    if (typeof v.picture === "number") parts.push("picture " + v.picture);
+    out += `<div class="moment-visual" title="Measured from the picture itself: frame motion, faces, loudness, scene cuts and picture visibility">👁 Visual <b>${m.visual_score}</b>` +
       (parts.length ? ` <span class="hint">${parts.join(" · ")}</span>` : "") + `</div>`;
   }
   if (m && m.vision && typeof m.vision.strength === "number") {
@@ -1390,6 +1418,47 @@ $("sortBtn").addEventListener("click", () => {
   renderMoments(lastMoments);
 });
 
+function updateMomentSelectionLabel() {
+  const total = lastMoments.length;
+  const count = selectedMoments.length;
+  $("momentsSelection").textContent = `${count} of ${total} selected`;
+  $("renderSelBtn").textContent = count
+    ? `Generate selected (${count})` : "Generate selected";
+}
+
+function filterMomentCards() {
+  const q = $("momentSearch").value.trim().toLocaleLowerCase();
+  let visible = 0;
+  document.querySelectorAll("#moments .moment").forEach((card) => {
+    const match = !q || (card.dataset.search || "").includes(q);
+    card.classList.toggle("moment-filtered-out", !match);
+    if (match) visible++;
+  });
+  $("momentsCount").textContent = q
+    ? `${visible} of ${lastMoments.length} moments`
+    : `${lastMoments.length} moment${lastMoments.length === 1 ? "" : "s"}`;
+}
+
+$("momentSearch").addEventListener("input", filterMomentCards);
+$("selectVisibleBtn").addEventListener("click", () => {
+  document.querySelectorAll("#moments .moment:not(.moment-filtered-out) input[type=checkbox]")
+    .forEach((cb) => {
+      cb.checked = true;
+      const i = Number(cb.dataset.i);
+      if (!selectedMoments.includes(i)) selectedMoments.push(i);
+    });
+  updateMomentSelectionLabel();
+});
+$("clearVisibleBtn").addEventListener("click", () => {
+  document.querySelectorAll("#moments .moment:not(.moment-filtered-out) input[type=checkbox]")
+    .forEach((cb) => {
+      cb.checked = false;
+      const i = Number(cb.dataset.i);
+      selectedMoments = selectedMoments.filter((x) => x !== i);
+    });
+  updateMomentSelectionLabel();
+});
+
 function renderMoments(moments) {
   const box = $("moments");
   box.innerHTML = "";
@@ -1405,11 +1474,16 @@ function renderMoments(moments) {
   const order = [...moments].sort((a, b) => sortDesc ? b.virality - a.virality : a.virality - b.virality);
   $("momentsCount").textContent = `${moments.length} moment${moments.length === 1 ? "" : "s"}`;
   selectedMoments = moments.map((_, i) => i);
-  order.forEach((m) => {
+  $("momentSearch").value = "";
+  $("momentsCount").textContent = `${moments.length} moment${moments.length === 1 ? "" : "s"}`;
+  order.forEach((m, rank) => {
     const i = moments.indexOf(m);
     const div = document.createElement("div");
     div.className = "moment";
-    div.style.animationDelay = Math.min(order.indexOf(m) * 60, 360) + "ms";
+    div.dataset.search = [m.title, m.hook, m.reason, m.matched,
+      m.platform && m.platform.name, m.incident_type && m.incident_type.label]
+      .filter(Boolean).join(" ").toLocaleLowerCase();
+    div.style.animationDelay = Math.min(rank * 60, 360) + "ms";
     const tags = [
       m.caption_edited ? '<span class="edited-tag">edited</span>' : "",
       m.trimmed ? '<span class="edited-tag">trimmed</span>' : "",
@@ -1424,13 +1498,18 @@ function renderMoments(moments) {
        clicking the title or the chevron opens it. */
     div.innerHTML = `
       <input type="checkbox" data-i="${i}" checked aria-label="Select clip">
-      <div class="moment-thumb"><img src="/files/${jobId}/thumb.jpg" alt="" loading="lazy" onerror="this.remove()"><span class="moment-dur">${Math.round(m.end - m.start)}s</span></div>
+      <div class="moment-thumb">
+        <img src="/files/${jobId}/thumb.jpg" alt="" loading="lazy" onerror="this.remove()">
+        <span class="moment-rank">#${rank + 1}</span>
+        <span class="moment-dur">${Math.round(m.end - m.start)}s</span>
+      </div>
       <div class="moment-body">
         <div class="moment-head">
           <div class="moment-title" title="Click for details">${escapeHtml(m.title)}</div>
           <button type="button" class="moment-toggle" aria-label="Show details">▾</button>
         </div>
         <div class="moment-meta">${fmtTime(m.start)} → ${fmtTime(m.end)} · ${Math.round(m.end - m.start)}s</div>
+        <div class="moment-quality-summary">${momentQualitySummary(m)}</div>
         <div class="moment-detail hidden">
           <div class="moment-tags">${tags} ${platformTag(m)}${incidentTag(m)}</div>
           <div class="moment-hook">${escapeHtml(m.hook)}</div>
@@ -1447,7 +1526,7 @@ function renderMoments(moments) {
           <div class="pkg-panel hidden" data-i="${i}"></div>
         </div>
       </div>
-      <div class="vbadge ${badgeClass(m.virality)}" style="--p:${m.virality}">
+      <div class="vbadge ${badgeClass(m.virality)}" style="--p:${m.virality}" title="Virality score: ${m.virality} out of 100">
         <span class="vscore" data-v="${m.virality}">0</span>
         <span class="vlabel">virality</span>
       </div>`;
@@ -1462,6 +1541,7 @@ function renderMoments(moments) {
       const i = parseInt(cb.dataset.i, 10);
       selectedMoments = selectedMoments.filter((x) => x !== i);
       if (cb.checked) selectedMoments.push(i);
+      updateMomentSelectionLabel();
     });
   });
   box.querySelectorAll(".editCapBtn").forEach((btn) =>
@@ -1477,6 +1557,8 @@ function renderMoments(moments) {
       const nowHidden = det.classList.toggle("hidden");
       card.classList.toggle("open", !nowHidden);
     }));
+  updateMomentSelectionLabel();
+  filterMomentCards();
   renderTimeline(moments);
 }
 

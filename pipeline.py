@@ -8,6 +8,7 @@ All code is original, written for this project.
 """
 
 import hashlib
+import math
 import json
 import os
 import re
@@ -1189,6 +1190,114 @@ class _LazyFeatures:
         return self._frames(a, max(a, b))
 
 
+def _segment_word_dicts(seg):
+    """Convert one Whisper segment to word records.
+
+    Prefer Whisper's real word timestamps. If the backend omits them,
+    allocate the segment duration by token character weight rather than
+    equal slices; this is a better fallback for words of very different
+    lengths while preserving the exact segment endpoints.
+    """
+    out = []
+    if getattr(seg, "words", None):
+        for word in seg.words:
+            token = str(getattr(word, "word", "")).strip()
+            if not token:
+                continue
+            try:
+                start, end = float(word.start), float(word.end)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                continue
+            record = {"start": start, "end": end, "word": token}
+            try:
+                raw_probability = getattr(word, "probability", None)
+                if raw_probability is not None:
+                    probability = float(raw_probability)
+                    if math.isfinite(probability):
+                        record["probability"] = max(
+                            0.0, min(1.0, probability))
+            except (TypeError, ValueError, OverflowError):
+                pass
+            out.append(record)
+        return out
+
+    tokens = str(getattr(seg, "text", "")).strip().split()
+    if not tokens:
+        return out
+    try:
+        start, end = float(seg.start), float(seg.end)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return out
+    duration = end - start
+    if duration <= 0:
+        return out
+    weights = [max(1, len(token.strip(".,!?;:\"'()[]{}"))) for token in tokens]
+    total = float(sum(weights))
+    cursor = start
+    for index, (token, weight) in enumerate(zip(tokens, weights)):
+        token_end = (end if index == len(tokens) - 1
+                     else cursor + duration * weight / total)
+        out.append({"start": cursor, "end": token_end, "word": token})
+        cursor = token_end
+    return out
+
+
+def _bound_transcribed_words(words, audio_dur):
+    """Validate and bound transcript words to the source audio timeline."""
+    bounded = []
+    try:
+        duration = max(0.0, float(audio_dur))
+    except (TypeError, ValueError, OverflowError):
+        return []
+    for item in words:
+        if not isinstance(item, dict):
+            continue
+        token = str(item.get("word", "")).strip()
+        if not token:
+            continue
+        try:
+            raw_start = float(item["start"])
+            raw_end = float(item["end"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        # Reject non-finite timestamps explicitly: NaN bypasses ordinary
+        # range comparisons and can poison every downstream window index.
+        if not math.isfinite(raw_start) or not math.isfinite(raw_end):
+            continue
+        start = max(0.0, raw_start)
+        end = min(duration, raw_end)
+        if start >= duration or raw_end <= raw_start or end <= start:
+            continue
+        record = {"start": start, "end": end, "word": token}
+        try:
+            raw_probability = item.get("probability")
+            if raw_probability is not None:
+                probability = float(raw_probability)
+                if math.isfinite(probability):
+                    record["probability"] = max(
+                        0.0, min(1.0, probability))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        bounded.append(record)
+    # For identical starts, retain the longer interval first. Otherwise a
+    # short duplicate hypothesis can consume the timeline and trim a valid
+    # longer word to nothing. Python's stable sort preserves decoder order
+    # when both start and duration match.
+    bounded.sort(key=lambda item: (item["start"],
+                                   -(item["end"] - item["start"])))
+    # Whisper occasionally emits overlapping word intervals. Keep the
+    # earlier word and trim the next word to its end; discard intervals
+    # that become empty after trimming.
+    clean = []
+    for record in bounded:
+        if clean and record["start"] < clean[-1]["end"]:
+            record = dict(record)
+            record["start"] = clean[-1]["end"]
+        if record["end"] > record["start"]:
+            clean.append(record)
+    return clean
+
+
 def _collect_words(segments, audio_dur, progress_cb, pct):
     """Segment -> word dicts: a mirror of the collector inside
     transcribe() (same progress formula, same segment-level
@@ -1203,23 +1312,7 @@ def _collect_words(segments, audio_dur, progress_cb, pct):
                 progress_cb(p, f"Transcribing audio - "
                             f"{_fmt_clock(seg.end)} of "
                             f"{_fmt_clock(audio_dur)}")
-        if seg.words:
-            for w in seg.words:
-                out.append(
-                    {"start": float(w.start), "end": float(w.end),
-                     "word": w.word.strip()}
-                )
-        else:
-            tokens = seg.text.strip().split()
-            if not tokens:
-                continue
-            dur = (seg.end - seg.start) / len(tokens)
-            for j, tok in enumerate(tokens):
-                out.append({
-                    "start": seg.start + j * dur,
-                    "end": seg.start + (j + 1) * dur,
-                    "word": tok,
-                })
+        out.extend(_segment_word_dicts(seg))
     return out
 
 
@@ -1326,13 +1419,7 @@ def _transcribe_chunked(model, wav_path, lang, progress_cb):
                             "voice filtering)")
             words = _chunked_decode(model, reader, lang, progress_cb,
                                     pct, use_vad=False)
-        words = [w for w in words if w["word"]]
-        bounded = []
-        for w in words:
-            if w["start"] >= audio_dur:
-                continue
-            w["end"] = min(w["end"], audio_dur)
-            bounded.append(w)
+        bounded = _bound_transcribed_words(words, audio_dur)
         if progress_cb:
             progress_cb(100, f"Transcription complete "
                              f"({len(bounded)} words)")
@@ -1615,25 +1702,7 @@ def _transcribe_once(video_path, model_name="base", progress_cb=None,
                     progress_cb(pct, f"Transcribing audio - "
                                 f"{_fmt_clock(seg.end)} of "
                                 f"{_fmt_clock(audio_dur)}")
-            if seg.words:
-                for w in seg.words:
-                    out.append(
-                        {"start": float(w.start), "end": float(w.end),
-                         "word": w.word.strip()}
-                    )
-            else:
-                # fall back to segment-level timing split evenly
-                # across tokens
-                tokens = seg.text.strip().split()
-                if not tokens:
-                    continue
-                dur = (seg.end - seg.start) / len(tokens)
-                for j, tok in enumerate(tokens):
-                    out.append({
-                        "start": seg.start + j * dur,
-                        "end": seg.start + (j + 1) * dur,
-                        "word": tok,
-                    })
+            out.extend(_segment_word_dicts(seg))
         return out
 
     try:
@@ -1663,19 +1732,11 @@ def _transcribe_once(video_path, model_name="base", progress_cb=None,
             audio, word_timestamps=True, vad_filter=False,
             language=lang)
         words = _collect(segments)
-    words = [w for w in words if w["word"]]
-    # Word timings must live inside the audio they came from. On
-    # near-silent or pathological input the decoder can emit words
-    # stamped far past the end of the file, and every downstream
-    # window (detection, captions, exports) trusts those numbers.
+    # Word timings must be finite, positive and inside the audio
+    # they came from. Invalid decoder timestamps must not leak into
+    # detection, captions or exports.
     audio_dur = len(audio) / 16000.0
-    bounded = []
-    for w in words:
-        if w["start"] >= audio_dur:
-            continue
-        w["end"] = min(w["end"], audio_dur)
-        bounded.append(w)
-    words = bounded
+    words = _bound_transcribed_words(words, audio_dur)
     if progress_cb:
         progress_cb(100, f"Transcription complete ({len(words)} words)")
     return words
@@ -1689,7 +1750,8 @@ def transcript_text(words):
             start = w["start"]
         cur.append(w["word"])
         # break line roughly every 12 words
-        if len(cur) >= 12:
+        if (len(cur) >= 12
+                or cur[-1].rstrip().endswith((".", "!", "?"))):
             lines.append(f"[{int(start // 60):02d}:{int(start % 60):02d}] "
                          + " ".join(cur))
             cur, start = [], None
@@ -1745,13 +1807,25 @@ _LOCAL_TRANSCRIPT_BUDGET = 48000  # rendered transcript chars per chunk
 
 
 def _local_transcript_chunks(words, max_chars=_LOCAL_TRANSCRIPT_BUDGET):
-    """Split words into consecutive spans whose transcript_text()
-    rendering stays within max_chars. Splits only on the same 12-word
-    line boundaries transcript_text() itself uses, so the [mm:ss]
-    markers stay exact."""
+    """Split transcript into bounded consecutive chunks at sentence lines.
+
+    Line boundaries mirror transcript_text(): sentence endings or
+    twelve words, whichever comes first. Timestamp markers therefore
+    remain exact and the prompt character budget includes each marker.
+    """
+    groups, group = [], []
+    for word in words:
+        group.append(word)
+        if (len(group) >= 12
+                or str(word.get("word", "")).rstrip().endswith(
+                    (".", "!", "?"))):
+            groups.append(group)
+            group = []
+    if group:
+        groups.append(group)
+
     chunks, cur, cur_len = [], [], 0
-    for i in range(0, len(words), 12):
-        group = words[i:i + 12]
+    for group in groups:
         start = group[0]["start"]
         line = (f"[{int(start // 60):02d}:{int(start % 60):02d}] "
                 + " ".join(w["word"] for w in group))
@@ -1785,6 +1859,51 @@ def _grow_to_min(s, e, min_s, lo, hi):
         grow_l = min(need, s - lo)
         s -= grow_l
     return s, e
+
+
+def _snap_moment_boundaries(moment, words, tolerance=1.25,
+                            min_duration=0.0, max_duration=None):
+    """Snap a candidate to nearby word edges without changing its meaning.
+
+    Local LLM timestamps can land inside a spoken word. Consider only
+    boundaries within tolerance and choose the closest valid pair; if no
+    pair preserves the requested duration range, keep the original edges.
+    """
+    if not words:
+        return moment
+    try:
+        start, end = float(moment["start"]), float(moment["end"])
+    except (KeyError, TypeError, ValueError):
+        return moment
+    starts, ends = [], []
+    for word in words:
+        try:
+            ws, we = float(word["start"]), float(word["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(ws - start) <= tolerance:
+            starts.append((abs(ws - start), ws))
+        if abs(we - end) <= tolerance:
+            ends.append((abs(we - end), we))
+    if not starts or not ends:
+        return moment
+    starts.sort()
+    ends.sort()
+    best = None
+    for sd, snapped_start in starts[:12]:
+        for ed, snapped_end in ends[:12]:
+            duration = snapped_end - snapped_start
+            if duration <= 0 or duration < min_duration - 0.01:
+                continue
+            if max_duration is not None and duration > max_duration + 0.01:
+                continue
+            cost = sd + ed
+            if best is None or cost < best[0]:
+                best = (cost, snapped_start, snapped_end)
+    if best is not None:
+        moment["start"] = round(best[1], 3)
+        moment["end"] = round(best[2], 3)
+    return moment
 
 
 def _parse_local_moments(data, clip_max_s, clip_min_s=0.0,
@@ -1886,6 +2005,7 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
         progress_cb(2, "Starting Built-in AI")
     local_ai.ensure_server(progress_cb)
 
+    word_starts, word_prefix_max_ends = _build_word_window_index(words)
     chunks = _local_transcript_chunks(words)
     moments = []
     for i, cwords in enumerate(chunks):
@@ -1918,9 +2038,14 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             span = (words[0]["start"], words[-1]["end"])
         else:
             span = (0.0, None)
-        moments.extend(_parse_local_moments(
+        parsed = _parse_local_moments(
             data, clip_max_s, clip_min_s,
-            span_lo=span[0], span_hi=span[1]))
+            span_lo=span[0], span_hi=span[1])
+        for moment in parsed:
+            _snap_moment_boundaries(
+                moment, cwords, min_duration=clip_min_s,
+                max_duration=clip_max_s)
+        moments.extend(parsed)
 
     # Stage 1 visual signals: score EVERY candidate from the
     # picture itself before ranking (fail-silent - no video or a
@@ -1929,7 +2054,8 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
         if progress_cb:
             progress_cb(93, "Checking the picture "
                             "(visual signals)")
-        _attach_visual_scores(moments, video_path, audio_profile)
+        _attach_visual_scores(moments, video_path, audio_profile,
+                              category=category)
 
     # merge: best first, drop moments overlapping a picked one by
     # >30% of the shorter clip (same rule as the offline detector).
@@ -1937,17 +2063,30 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     # this ranking (stored virality stays the model's own number).
     # Stage 1: ranking uses combined_score (words + picture) when
     # the visual pass measured the moment, else plain virality.
-    if category == "bodycam":
-        for m in moments:
-            ww = [w for w in words
-                  if w["end"] > m["start"] and w["start"] < m["end"]]
+    # Transcript quality is measured for every candidate before
+    # non-max suppression, so a strong narrative can beat a merely
+    # keyword-dense window. Keep the model's virality untouched.
+    prev_content = set()
+    moment_content = {}
+    for m in sorted(moments, key=lambda x: x["start"]):
+        ww = _window_word_slice(
+            words, word_starts, word_prefix_max_ends,
+            m["start"], m["end"])
+        # Reuse this exact transcript slice during duplicate filtering;
+        # avoid a second full-word scan for every candidate moment.
+        moment_content[id(m)] = _content_words(ww)
+        audio_level = _window_audio_level(
+            audio_profile, m["start"], m["end"])
+        sub = _subscores(ww, prev_content, m["end"] - m["start"],
+                         category=category, audio_level=audio_level)
+        m["_selection_score"] = _moment_rank_score(
+            m.get("combined_score", m["virality"]), sub)
+        if category == "bodycam":
             m["_tboost"] = classify_incident_type(ww)["boost"]
-        moments.sort(key=lambda m: m.get("combined_score",
-                                         m["virality"])
-                     + m.get("_tboost", 0), reverse=True)
-    else:
-        moments.sort(key=lambda m: m.get("combined_score",
-                                         m["virality"]), reverse=True)
+        prev_content = moment_content[id(m)]
+    moments.sort(key=lambda m: m.get("_selection_score",
+                                     m["virality"])
+                 + m.get("_tboost", 0), reverse=True)
     # Stage 2 over-fetch: when the Vision Brain will re-rank, keep
     # up to 3x the requested count as finalists; the vision pass
     # below cuts the list back to max_clips after looking at them.
@@ -1955,16 +2094,27 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
                      and local_ai.vision_ready())
     pick_limit = max_clips * 3 if vision_on else max_clips
     picked = []
+    picked_content = []
     for m in moments:
         s, e = m["start"], m["end"]
-        overlap = False
-        for p in picked:
-            inter = max(0.0, min(e, p["end"]) - max(s, p["start"]))
-            if inter > 0.3 * min(e - s, p["end"] - p["start"]):
-                overlap = True
+        content = moment_content[id(m)]
+        duplicate = False
+        for prior, prior_content in zip(picked, picked_content):
+            inter = max(0.0, min(e, prior["end"])
+                        - max(s, prior["start"]))
+            overlap_ratio = inter / max(
+                1e-9, min(e - s, prior["end"] - prior["start"]))
+            union = content | prior_content
+            similarity = (len(content & prior_content) / len(union)
+                          if union else 0.0)
+            if _moment_windows_duplicate(
+                    overlap_ratio, similarity,
+                    len(content), len(prior_content)):
+                duplicate = True
                 break
-        if not overlap:
+        if not duplicate:
             picked.append(m)
+            picked_content.append(content)
         if len(picked) >= pick_limit:
             break
     for m in picked:
@@ -1973,7 +2123,8 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     # re-ranks them (fail-silent - its verdicts only ever ADD
     # fields; a failed pass leaves the Stage-1 order in place).
     if vision_on and picked:
-        _vision_pass(picked, video_path, progress_cb)
+        _vision_pass(picked, video_path, progress_cb,
+                     category=category)
         if any("final_score" in m for m in picked):
             picked.sort(
                 key=lambda m: m.get(
@@ -1986,8 +2137,9 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     # stay the model's), they never replace or invent them.
     prev_content = set()
     for m in sorted(picked, key=lambda x: x["start"]):
-        ww = [w for w in words
-              if w["end"] > m["start"] and w["start"] < m["end"]]
+        ww = _window_word_slice(
+            words, word_starts, word_prefix_max_ends,
+            m["start"], m["end"])
         m["signals"] = window_signals(ww, prev_content,
                                       m["end"] - m["start"])
         _attach_subscores(
@@ -1995,7 +2147,9 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             category=category,
             audio_level=_window_audio_level(audio_profile,
                                             m["start"], m["end"]))
-        prev_content = _content_words(ww)
+        prev_content = moment_content[id(m)]
+    for m in picked:
+        m.pop("_selection_score", None)
     if progress_cb:
         progress_cb(100, f"Found {len(picked)} moments")
     return picked
@@ -2017,6 +2171,8 @@ OFFLINE_ENERGY_WORDS = {
     "busted", "exploded", "explosion", "shots", "fired", "chase",
     "sirens", "arrested", "arrest", "gun", "police", "officer",
     "suspect", "haha", "lol", "hilarious", "terrifying", "scary",
+    "laugh", "laughs", "laughing", "laughed", "laughter", "giggle",
+    "giggles", "chuckled", "chuckling",
     "dangerous", "stunning", "jaw-dropping",
 }
 
@@ -2041,9 +2197,39 @@ def _clean_word(w):
 
 
 def _content_words(win_words):
-    return {_clean_word(w["word"]) for w in win_words
-            if len(_clean_word(w["word"])) > 2
-            and _clean_word(w["word"]) not in _OFFLINE_STOPWORDS}
+    """Return a normalized content signature with one clean per word."""
+    content = set()
+    for word in win_words:
+        token = _clean_word(word["word"])
+        if len(token) > 2 and token not in _OFFLINE_STOPWORDS:
+            content.add(token)
+    return content
+
+
+def _moment_windows_duplicate(overlap_ratio, similarity,
+                             content_size=0, prior_content_size=0):
+    """Whether two candidate moments are redundant in time or content.
+
+    Strongly identical, substantial transcript signatures are duplicates
+    even when the same spoken material reappears at a distant timestamp.
+    Short signatures still require temporal overlap to avoid suppressing
+    unrelated clips that happen to share a few common words.
+    """
+    # Jaccard similarity falls quickly when one window includes extra
+    # framing words. Use containment as well: if nearly all of the shorter
+    # signature appears in the longer one, these are the same moment.
+    # Jaccard = intersection / union, so recover the intersection before
+    # dividing by the shorter signature length.
+    union_size = max(0, content_size) + max(0, prior_content_size)
+    intersection = (similarity * union_size / (1.0 + similarity)
+                    if similarity > 0 else 0.0)
+    containment = intersection / max(
+        1, min(content_size, prior_content_size))
+    substantial_repeat = (
+        min(content_size, prior_content_size) >= 5
+        and (similarity >= 0.92 or containment >= 0.88))
+    return (overlap_ratio > 0.30 or substantial_repeat
+            or (similarity >= 0.78 and overlap_ratio > 0.08))
 
 
 def _window_components(win_words, prev_content, win_dur, lexicon=None):
@@ -2064,26 +2250,45 @@ def _window_components(win_words, prev_content, win_dur, lexicon=None):
                 for w in win_words)
     punct_score = min(100, punct * 25)
 
-    energy_hits = [w["word"].strip(",.!?;:") for w in win_words
-                   if _clean_word(w["word"]) in OFFLINE_ENERGY_WORDS]
+    # Normalize each transcript token once. Candidate scoring invokes
+    # this routine many times over overlapping windows, so reusing the
+    # cleaned tokens avoids repeated regex/punctuation work per word.
+    cleaned = [_clean_word(w["word"]) for w in win_words]
+    energy_hits = [w["word"].strip(",.!?;:")
+                   for w, token in zip(win_words, cleaned)
+                   if token in OFFLINE_ENERGY_WORDS]
     energy_score = min(100, len(energy_hits) * 22)
 
     lex_hits = []
     if lexicon:
         lex_hits = [w["word"].strip(",.!?;:")
-                    for w in win_words
-                    if _clean_word(w["word"]) in lexicon]
+                    for w, token in zip(win_words, cleaned)
+                    if token in lexicon]
     lex_score = min(100, len(lex_hits) * 20)
 
-    emo_hits = [w["word"].strip(",.!?;:") for w in win_words
-                if _clean_word(w["word"]) in EMOTION_WORDS]
+    emo_hits = [w["word"].strip(",.!?;:")
+                for w, token in zip(win_words, cleaned)
+                if token in EMOTION_WORDS]
     emo_score = min(100, len(emo_hits) * 20)
 
     caps = sum(1 for w in win_words
                if len(w["word"]) > 2 and w["word"].isupper())
     caps_score = min(100, caps * 20)
 
-    content = _content_words(win_words)
+    probabilities = []
+    for word in win_words:
+        try:
+            probability = float(word.get("probability"))
+            if math.isfinite(probability):
+                probabilities.append(max(0.0, min(1.0, probability)))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    # No confidence metadata (e.g. legacy transcripts) stays neutral.
+    confidence_score = (100.0 * sum(probabilities) / len(probabilities)
+                        if probabilities else 100.0)
+
+    content = {token for token in cleaned
+               if len(token) > 2 and token not in _OFFLINE_STOPWORDS}
     if prev_content and content:
         union = content | prev_content
         jaccard = len(content & prev_content) / len(union) if union else 0
@@ -2108,6 +2313,8 @@ def _window_components(win_words, prev_content, win_dur, lexicon=None):
         "emo_hits": emo_hits, "emo_score": emo_score,
         "caps": caps, "caps_score": caps_score,
         "novelty_score": novelty_score,
+        "confidence_score": confidence_score,
+        "confidence_available": bool(probabilities),
         "silence": silence, "silence_pen": silence_pen,
         "filler_dur": filler_dur, "filler_pen": filler_pen,
     }
@@ -2312,6 +2519,21 @@ def category_info(category):
     return key, CATEGORIES[key]
 
 
+_AUDIO_PROFILE_CACHE = {}
+_AUDIO_PROFILE_CACHE_LOCK = threading.Lock()
+
+
+def _audio_profile_cache_key(video_path, bucket_s):
+    """File-signature key so repeated detection can reuse the audio scan."""
+    try:
+        st = os.stat(video_path)
+        return (os.path.abspath(video_path), st.st_size,
+                getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)),
+                float(bucket_s))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def audio_energy_profile(video_path, bucket_s=1.0):
     """Per-bucket voice level of a video's audio, or None.
 
@@ -2321,6 +2543,14 @@ def audio_energy_profile(video_path, bucket_s=1.0):
     first element... (kept simple: returns (buckets, median_db)).
     Any failure (no audio stream, ffmpeg error) returns None - the
     scorers then simply drop their audio terms."""
+    if not video_path:
+        return None
+    cache_key = _audio_profile_cache_key(video_path, bucket_s)
+    if cache_key is not None:
+        with _AUDIO_PROFILE_CACHE_LOCK:
+            cached = _AUDIO_PROFILE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     import math
     try:
         import numpy as np
@@ -2371,7 +2601,13 @@ def audio_energy_profile(video_path, bucket_s=1.0):
         return None
     means = sorted(b["mean_db"] for b in buckets)
     median_db = means[len(means) // 2]
-    return buckets, median_db
+    result = (buckets, median_db)
+    if cache_key is not None:
+        with _AUDIO_PROFILE_CACHE_LOCK:
+            _AUDIO_PROFILE_CACHE[cache_key] = result
+            while len(_AUDIO_PROFILE_CACHE) > 4:
+                _AUDIO_PROFILE_CACHE.pop(next(iter(_AUDIO_PROFILE_CACHE)))
+    return result
 
 
 def _window_audio_level(profile, start, end):
@@ -2434,13 +2670,16 @@ def _visual_cache_key(video_path):
 
 
 def _motion_timeline(video_path, duration):
-    """(per-second mean motion 0..1, per-second cut counts) from a
-    single streamed ffmpeg pass, or (None, None)."""
+    """Per-second motion, cut counts and near-black pixel ratios.
+
+    Metrics share one tiny streamed ffmpeg pass. A strict near-black
+    threshold avoids treating ordinary low-light/night footage as blank.
+    """
     import math
     try:
         import numpy as np
     except ImportError:
-        return None, None
+        return None, None, None
     fps = 2 if duration <= 4 * 3600 else 1
     fw, fh = 160, 90
     frame_bytes = fw * fh
@@ -2453,20 +2692,22 @@ def _motion_timeline(video_path, duration):
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL)
     except OSError:
-        return None, None
-    diffs = []
+        return None, None, None
+    diffs, black_ratios = [], []
     try:
         prev = None
         while True:
             raw = proc.stdout.read(frame_bytes)
             if not raw or len(raw) < frame_bytes:
                 break
-            fr = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
+            pixels = np.frombuffer(raw, dtype=np.uint8)
+            fr = pixels.astype(np.float32)
+            black_ratios.append(float(np.mean(pixels < 8)))
             if prev is not None:
                 diffs.append(float(np.mean(np.abs(fr - prev))) / 255.0)
             prev = fr
     except Exception:  # noqa: BLE001 - best-effort pass
-        diffs = []
+        diffs, black_ratios = [], []
     finally:
         try:
             proc.stdout.close()
@@ -2480,20 +2721,28 @@ def _motion_timeline(video_path, duration):
             except Exception:  # noqa: BLE001
                 pass
     if len(diffs) < fps:
-        return None, None
+        return None, None, None
     n_sec = int(math.ceil(len(diffs) / fps))
     motion = [0.0] * n_sec
     cuts = [0] * n_sec
+    black = [0.0] * n_sec
+    black_n = [0] * n_sec
     for i, d in enumerate(diffs):
-        s = i // fps
-        motion[s] += d
+        sec = i // fps
+        motion[sec] += d
         if d > _VISUAL_CUT_DIFF:
-            cuts[s] += 1
-    per = float(fps)
-    motion = [round(m / per, 4) for m in motion]
-    return motion, cuts
-
-
+            cuts[sec] += 1
+    # Associate each difference with its later frame, so the arrays
+    # describe the same per-second windows.
+    for i, ratio in enumerate(black_ratios[1:]):
+        sec = i // fps
+        if sec < n_sec:
+            black[sec] += ratio
+            black_n[sec] += 1
+    motion = [round(v / float(fps), 4) for v in motion]
+    black = [round(black[i] / max(1, black_n[i]), 4)
+             for i in range(n_sec)]
+    return motion, cuts, black
 def _face_timeline(video_path, duration):
     """Sparse face samples: (times, present 0/1, max face area
     fraction) every _VISUAL_FACE_EVERY_S seconds, or None when no
@@ -2545,7 +2794,7 @@ def _build_visual_profile(video_path, audio_profile=None):
     duration = probe_duration(video_path) or 0.0
     if not duration:
         return None
-    motion, cuts = _motion_timeline(video_path, duration)
+    motion, cuts, black = _motion_timeline(video_path, duration)
     audio = audio_profile
     if audio is None:
         audio = audio_energy_profile(video_path, bucket_s=1.0)
@@ -2553,15 +2802,13 @@ def _build_visual_profile(video_path, audio_profile=None):
     if motion is None and audio is None and faces is None:
         return None
     prof = {"duration": round(duration, 2), "motion": motion,
-            "cuts": cuts, "audio": audio, "face": faces,
-            "motion_p95": 0.0}
+            "cuts": cuts, "black": black, "audio": audio,
+            "face": faces, "motion_p95": 0.0}
     if motion:
         srt = sorted(motion)
         prof["motion_p95"] = srt[min(len(srt) - 1,
                                      int(0.95 * len(srt)))]
     return prof
-
-
 def visual_profile(video_path, audio_profile=None):
     """The video's Stage-1 visual timeline (see the section
     comment), cached per (path, size, mtime); None when every pass
@@ -2587,12 +2834,8 @@ def visual_profile(video_path, audio_profile=None):
         return None
 
 
-def visual_window_score(profile, start, end):
-    """(visual_score 0-100, components dict) for one window from a
-    visual_profile, or (None, {}) when nothing could be measured.
-    Components are normalised against the video itself (motion by
-    its own 95th percentile, loudness as arousal above its own
-    median), so a quiet video's one loud moment still scores."""
+def visual_window_score(profile, start, end, category="general"):
+    """Return (score 0-100, component scores) for a candidate window."""
     import math
     if not profile:
         return None, {}
@@ -2614,8 +2857,7 @@ def visual_window_score(profile, start, end):
         hi = min(len(cuts), int(math.ceil(end)))
         seg = cuts[lo:hi]
         if seg:
-            per_min = sum(seg) / dur * 60.0
-            comps["cuts"] = min(100.0, per_min * 5.0)
+            comps["cuts"] = min(100.0, sum(seg) / dur * 300.0)
     if profile.get("audio"):
         lvl = _window_audio_level(profile["audio"], start, end)
         if lvl is not None:
@@ -2631,18 +2873,42 @@ def visual_window_score(profile, start, end):
             size = (sum(areas) / len(areas)) if areas else 0.0
             comps["face"] = (0.55 * presence * 100.0
                              + 0.45 * min(100.0, size * 350.0))
-    weights = {"motion": 0.35, "loudness": 0.25, "face": 0.25,
-               "cuts": 0.15}
+    black = profile.get("black")
+    if black:
+        lo = max(0, int(start))
+        hi = min(len(black), int(math.ceil(end)))
+        seg = black[lo:hi]
+        if seg:
+            comps["picture"] = 100.0 * (1.0 - sum(seg) / len(seg))
+    key, _info = category_info(category)
+    visual_weights = {
+        "general": {"motion": 0.32, "loudness": 0.23, "face": 0.23,
+                    "cuts": 0.12, "picture": 0.10},
+        "bodycam": {"motion": 0.36, "loudness": 0.24, "face": 0.16,
+                    "cuts": 0.16, "picture": 0.08},
+        "podcast": {"motion": 0.10, "loudness": 0.25, "face": 0.38,
+                    "cuts": 0.07, "picture": 0.20},
+        "interview": {"motion": 0.10, "loudness": 0.22, "face": 0.40,
+                      "cuts": 0.08, "picture": 0.20},
+        "gaming": {"motion": 0.40, "loudness": 0.20, "face": 0.05,
+                   "cuts": 0.25, "picture": 0.10},
+        "education": {"motion": 0.10, "loudness": 0.15, "face": 0.25,
+                      "cuts": 0.10, "picture": 0.40},
+        "news": {"motion": 0.15, "loudness": 0.20, "face": 0.30,
+                 "cuts": 0.15, "picture": 0.20},
+    }
+    weights = visual_weights.get(key, visual_weights["general"])
     avail = [k for k in weights if k in comps]
     if not avail:
         return None, {}
     score = (sum(weights[k] * comps[k] for k in avail)
              / sum(weights[k] for k in avail))
+    if comps.get("picture", 100.0) <= 2.0:
+        score = min(score, 15.0)
     return int(round(score)), {k: int(round(v))
                                for k, v in comps.items()}
-
-
-def _attach_visual_scores(moments, video_path, audio_profile=None):
+def _attach_visual_scores(moments, video_path, audio_profile=None,
+                          category="general"):
     """Stage 1: attach visual_score / visual / combined_score to
     every candidate moment. Fail-silent: on any problem the
     moments are left exactly as they were (words-only ranking)."""
@@ -2653,8 +2919,8 @@ def _attach_visual_scores(moments, video_path, audio_profile=None):
         if not prof:
             return
         for m in moments:
-            vs, comps = visual_window_score(prof, m["start"],
-                                            m["end"])
+            vs, comps = visual_window_score(
+                prof, m["start"], m["end"], category=category)
             if vs is None:
                 continue
             m["visual_score"] = vs
@@ -2700,34 +2966,90 @@ _VISION_PROMPT = (
     "\"reason\": \"at most 12 words\"}}")
 
 
+def _split_mjpeg_frames(data):
+    """Split concatenated MJPEG output into complete JPEG byte strings."""
+    frames = []
+    cursor = 0
+    while data:
+        start = data.find(b"\xff\xd8", cursor)
+        if start < 0:
+            break
+        end = data.find(b"\xff\xd9", start + 2)
+        if end < 0:
+            break
+        frames.append(data[start:end + 2])
+        cursor = end + 2
+    return frames
+
+
+def _vision_prompt_for_category(category, n, title):
+    """Build a visual rubric that matches the selected content category."""
+    key, info = category_info(category)
+    if key == "bodycam":
+        return _VISION_PROMPT.format(n=n, title=str(title)[:60])
+    label = info.get("label", "General")
+    focus = info.get("focus") or (
+        "Prioritise visible action, clear human reactions, meaningful "
+        "scene changes and visually understandable story beats.")
+    return (
+        "You are the vision checker for a short-form video editor. "
+        f"The {n} images are frames sampled in order across one "
+        f"candidate moment from {label} content titled "
+        f"{str(title)[:60]}. Focus: {focus} "
+        "Judge only what is visible in the frames; do not infer events "
+        "or facts that are not shown. Score visual_strength from 0 to "
+        "100: 90+ is a highly compelling visual moment, 50 is ordinary "
+        "on-topic activity, under 25 is visually inactive or unclear. "
+        "Near-identical frames, title cards, static text screens and "
+        "outros should score low. best_frame_index is the 0-based index "
+        "of the single most visually compelling frame. Reply with only "
+        "this JSON object: "
+        '{"visual_strength": 0, "best_frame_index": 0, '
+        '"reason": "at most 12 words"}'
+    )
+
+
 def sample_frame_jpegs(video_path, start, end, count=4, width=640):
-    """[(t_seconds, base64 JPEG)] sampled inside [start, end] via
-    ffmpeg; [] on any failure."""
+    """[(t_seconds, base64 JPEG)] sampled in one ffmpeg decode pass."""
     import base64
-    if count == 4:
-        fracs = _VISION_FRAME_FRACS
-    else:
-        fracs = tuple((i + 1) / (count + 1) for i in range(count))
-    out = []
-    for f in fracs:
-        t = start + f * (end - start)
-        try:
-            r = subprocess.run(
-                ["ffmpeg", "-v", "error", "-ss", f"{t:.2f}",
-                 "-i", str(video_path), "-frames:v", "1",
-                 "-vf", f"scale='min({width},iw)':-2",
-                 "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=30)
-            if r.returncode == 0 and r.stdout:
-                out.append((t, base64.b64encode(
-                    r.stdout).decode("ascii")))
-        except Exception:  # noqa: BLE001 - a missing frame is fine
-            continue
-    return out
+    try:
+        start, end = float(start), float(end)
+        count, width = int(count), int(width)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    duration = end - start
+    if (not math.isfinite(start) or not math.isfinite(end)
+            or duration <= 0 or count <= 0 or width <= 0):
+        return []
+    # One ffmpeg process decodes all requested frames. Starting half an
+    # output interval into the window yields evenly spaced interior
+    # samples and avoids four independent seek/decode startups per clip.
+    step = duration / count
+    first_t = start + step * 0.5
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{first_t:.3f}",
+             "-i", str(video_path), "-t", f"{duration:.3f}",
+             "-frames:v", str(count),
+             "-vf", f"fps={count / duration:.8f},"
+                    f"scale='min({width},iw)':-2",
+             "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30)
+        if r.returncode != 0 or not r.stdout:
+            return []
+        frames = _split_mjpeg_frames(r.stdout)
+        return [
+            (start + step * (i + 0.5),
+             base64.b64encode(frame).decode("ascii"))
+            for i, frame in enumerate(frames[:count])
+        ]
+    except Exception:  # noqa: BLE001 - a missing frame is fine
+        return []
 
 
-def _vision_pass(moments, video_path, progress_cb=None):
+def _vision_pass(moments, video_path, progress_cb=None,
+                 category="general"):
     """Run the Vision Brain over the finalist moments in place:
     attaches vision_score / vision / vision_best_frame_t /
     final_score where the model answered. Never raises; two
@@ -2751,8 +3073,8 @@ def _vision_pass(moments, video_path, progress_cb=None):
                                             m["end"], count=4)
                 if not frames:
                     continue
-                prompt = _VISION_PROMPT.format(
-                    n=len(frames), title=str(m.get("title", ""))[:60])
+                prompt = _vision_prompt_for_category(
+                    category, len(frames), m.get("title", ""))
                 reply = local_ai.vision_chat(
                     [b for _t, b in frames], prompt)
                 data = local_ai.extract_json(reply)
@@ -2767,7 +3089,8 @@ def _vision_pass(moments, video_path, progress_cb=None):
                     "best_frame_index": bf,
                 }
                 m["vision_best_frame_t"] = round(frames[bf][0], 2)
-                base = m.get("combined_score", m["virality"])
+                base = m.get("_selection_score",
+                               m.get("combined_score", m["virality"]))
                 m["final_score"] = int(round(0.60 * base + 0.40 * vs))
                 fails = 0
             except Exception:  # noqa: BLE001 - per-moment best effort
@@ -2809,6 +3132,8 @@ def _subscores(win_words, prev_content, win_dur, category="general",
     # -- hook: the historical formula, plus a capped category-lexicon
     # contribution when a category is active.
     hook = 0.5 * energy + 0.3 * punct + 0.2 * caps
+    opening = _opening_quality(win_words)
+    hook = 0.75 * hook + 0.25 * opening
     if key != "general":
         hook += cat["lex_bias"]["hook"] * c["lex_score"] / 100.0
     hook = clamp(hook)
@@ -2816,10 +3141,14 @@ def _subscores(win_words, prev_content, win_dur, category="general",
     # -- retention: pace in the spoken sweet spot, fresh material,
     # open loops (questions), minus dead air / fillers.
     pace_fit = max(0.0, 100.0 - abs(density - 2.3) / 1.9 * 100.0)
+    confidence_penalty = (
+        max(0.0, 70.0 - c["confidence_score"]) * 0.20
+        if "confidence_score" in c else 0.0)
     retention = (0.30 * pace_fit + 0.25 * novelty
                  + 0.20 * c["density_score"] + 0.15 * punct
                  + 0.10 * energy
-                 - 0.6 * c["silence_pen"] - 0.4 * c["filler_pen"])
+                 - 0.6 * c["silence_pen"] - 0.4 * c["filler_pen"]
+                 - confidence_penalty)
     if key != "general":
         retention += cat["lex_bias"]["retention"] * c["lex_score"] / 100.0
     retention = clamp(retention)
@@ -2854,12 +3183,14 @@ def _subscores(win_words, prev_content, win_dur, category="general",
     if key != "general":
         story += cat["lex_bias"]["story"] * c["lex_score"] / 100.0
     story = clamp(story)
+    context = _context_quality(win_words)
+    ending = _ending_quality(win_words)
 
     # -- reasons: name the strongest measured driver of each number.
     def _hits(hits, n=3):
         return ", ".join(sorted(set(hits))[:n])
 
-    hook_bits = []
+    hook_bits = [f"first-seconds opening quality {opening}/100"]
     if c["punct"]:
         hook_bits.append(f"{c['punct']} question/exclamation marks")
     if c["energy_hits"]:
@@ -2876,6 +3207,9 @@ def _subscores(win_words, prev_content, win_dur, category="general",
 
     ret_bits = [f"{density:.1f} words/sec pace",
                 f"{novelty:.0f}% fresh topic"]
+    if c.get("confidence_score", 100.0) < 70:
+        ret_bits.append(
+            f"low ASR confidence ({c['confidence_score']:.0f}%)")
     if c["silence"] > 1.5:
         ret_bits.append(f"{c['silence']:.1f}s of dead air hurts it")
     elif c["filler_dur"] > 1.0:
@@ -2934,13 +3268,28 @@ def _subscores(win_words, prev_content, win_dur, category="general",
                     "why": "Longer, steadier moment - fits Facebook "
                            "Reels' longer watch sessions."}
 
-    return {"hook": hook, "retention": retention, "emotion": emotion,
-            "story": story,
-            "reasons": {"hook": hook_reason,
-                        "retention": retention_reason,
-                        "emotion": emotion_reason,
-                        "story": story_reason},
-            "platform": platform}
+    result = {
+        "hook": hook, "retention": retention, "emotion": emotion,
+        "story": story, "context": context, "ending": ending,
+        "reasons": {"hook": hook_reason,
+                    "retention": retention_reason,
+                    "emotion": emotion_reason,
+                    "story": story_reason,
+                    "context": (
+                        "Self-contained sentence framing"
+                        if context >= 75 else
+                        "May open with missing context or stop mid-thought"),
+                    "ending": (
+                        "Clear final sentence or resolved payoff"
+                        if ending >= 60 else
+                        "May trail off, end on filler, or miss its payoff")},
+        "platform": platform,
+    }
+    if c.get("confidence_available"):
+        result["confidence"] = int(round(c["confidence_score"]))
+        result["reasons"]["confidence"] = (
+            "Mean faster-whisper word probability")
+    return result
 
 
 def _attach_subscores(moment, win_words, prev_content, win_dur,
@@ -2961,12 +3310,150 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
         "emotion": sub["emotion"],
         "story": sub["story"],
     }
+    # _subscores already measured these once for candidate ranking;
+    # reuse them here instead of repeating the same transcript scans.
+    moment["scores"]["context"] = sub["context"]
+    moment["scores"]["ending"] = sub["ending"]
+    if "confidence" in sub:
+        moment["scores"]["confidence"] = sub["confidence"]
     moment["score_reasons"] = sub["reasons"]
     moment["platform"] = sub["platform"]
     # Huge Update: incident-type tag from the same window's words
     # (transcript evidence only - see classify_incident_type).
     moment["incident_type"] = classify_incident_type(win_words)
     return moment
+
+
+def _ending_quality(win_words):
+    """Score whether the final spoken seconds deliver a clean landing."""
+    if not win_words:
+        return 0
+    tail = win_words[-12:]
+    last = str(tail[-1].get("word", "")).strip()
+    token = _clean_word(last)
+    score = 45
+    if last.endswith(("!", "?")):
+        score += 25
+    elif last.endswith("."):
+        score += 20
+    elif last.endswith((",", ";", ":")):
+        score -= 12
+    if token in {"because", "and", "but", "if", "when", "although",
+                 "so", "which", "that", "to", "with", "of"}:
+        score -= 25
+    elif token in {"the", "a", "an", "for", "on", "in", "at", "as",
+                   "by", "from", "about", "into", "over", "under",
+                   "is", "are", "was", "were", "be", "been", "being",
+                   "has", "have", "had", "do", "does", "did", "can",
+                   "could", "would", "should", "will", "may", "might"}:
+        score -= 12
+    tail_tokens = [_clean_word(w.get("word", "")) for w in tail]
+    if token in FILLERS:
+        score -= 15
+    if len(tail_tokens) >= 2 and tuple(tail_tokens[-2:]) in FILLER_PHRASES:
+        score -= 18
+    if token in {"finally", "therefore", "exactly", "done", "yes",
+                 "no", "wow"}:
+        score += 12
+    if any(str(w.get("word", "")).strip().endswith((".", "!", "?"))
+           for w in tail[:-1]):
+        score += 8
+    # A complete sentence inside the tail is not a resolved clip ending if
+    # more speech follows it. Treat that extra speech as a continuation and
+    # reward an explicit landing at the actual end of the window.
+    final_has_boundary = last.endswith((".", "!", "?"))
+    if not final_has_boundary and any(
+            str(w.get("word", "")).strip().endswith((".", "!", "?"))
+            for w in tail[:-1]):
+        score -= 12
+    # Resolution cues distinguish a payoff from mere grammatical completion.
+    # Keep this small so a deterministic lexical hint cannot dominate evidence.
+    if token in {"solved", "worked", "won", "finished", "complete",
+                 "safe", "alive", "together", "home", "finally"}:
+        score += 8
+    return int(max(0, min(100, score)))
+
+
+def _context_quality(win_words):
+    """Estimate whether a transcript window is understandable on its own.
+
+    Rewards complete sentence boundaries and a resolved ending; gently
+    penalizes windows that open with a dangling connector/pronoun or
+    stop mid-thought. This is deliberately lexical and deterministic.
+    """
+    if not win_words:
+        return 0
+    first = str(win_words[0].get("word", "")).strip().lower()
+    last = str(win_words[-1].get("word", "")).strip()
+    score = 55.0
+    if first[:1].isupper():
+        score += 8
+    if first.rstrip(",.!?;:") in {
+            "and", "but", "because", "so", "although", "which",
+            "that", "then", "also", "however"}:
+        score -= 16
+    if first.rstrip(",.!?;:") in {
+            "he", "she", "it", "they", "this", "that", "these",
+            "those", "we", "you"}:
+        score -= 8
+    first_tokens = [_clean_word(w.get("word", ""))
+                    for w in win_words[:2]]
+    if first.rstrip(",.!?;:") in FILLERS:
+        score -= 12
+    if len(first_tokens) >= 2 and tuple(first_tokens) in FILLER_PHRASES:
+        score -= 10
+    if last.endswith((".", "!", "?")):
+        score += 20
+    elif last.endswith((",", ";", ":")):
+        score -= 10
+    # A final connective usually means the payoff is outside the clip.
+    if last.rstrip(",.!?;:").lower() in {
+            "because", "and", "but", "if", "when", "although",
+            "so", "which", "that", "to"}:
+        score -= 18
+    # Prefer windows containing a sentence boundary over one long,
+    # unbroken fragment, without rewarding punctuation spam.
+    boundaries = sum(1 for w in win_words
+                     if str(w.get("word", "")).rstrip().endswith(
+                         (".", "!", "?")))
+    score += min(12, boundaries * 3)
+    return int(max(0, min(100, round(score))))
+
+
+def _moment_rank_score(base_score, subscores):
+    """Blend model/visual score with hooks, story and standalone context.
+
+    Ranking-only: the published virality score is never rewritten.
+    Context is measured from the actual transcript window.
+    """
+    def bounded(name):
+        try:
+            value = float(subscores.get(name, 50))
+        except (TypeError, ValueError):
+            value = 50.0
+        if not math.isfinite(value):
+            value = 50.0
+        return max(0.0, min(100.0, value))
+
+    # The requested editorial qualities lead the transcript-derived
+    # component. Retention and a clean ending support them without
+    # overwhelming emotion, narrative, hook, or standalone context.
+    quality = (
+        0.24 * bounded("emotion")
+        + 0.22 * bounded("story")
+        + 0.20 * bounded("hook")
+        + 0.20 * bounded("context")
+        + 0.08 * bounded("retention")
+        + 0.06 * bounded("ending")
+    )
+    try:
+        base = float(base_score)
+    except (TypeError, ValueError):
+        base = 50.0
+    if not math.isfinite(base):
+        base = 50.0
+    base = max(0.0, min(100.0, base))
+    return int(round(0.72 * base + 0.28 * quality))
 
 
 # ---------------------------------------------------------------------------
@@ -3166,20 +3653,122 @@ def _score_offline_window(win_words, prev_content, win_dur,
     return virality, hook, flow, value, "; ".join(parts), _signal_chips(c)
 
 
+def _opening_quality(win_words, horizon_s=5.0):
+    """Score the first spoken seconds as a hook, not the whole clip."""
+    if not win_words:
+        return 0
+    start = float(win_words[0].get("start", 0.0))
+    opening = []
+    for word in win_words:
+        if len(opening) >= 12:
+            break
+        word_start = float(word.get("start", start))
+        if opening and word_start - start > horizon_s:
+            break
+        opening.append(word)
+    tokens = [_clean_word(w.get("word", "")) for w in opening]
+    energy = sum(t in OFFLINE_ENERGY_WORDS for t in tokens)
+    emotion = sum(t in EMOTION_WORDS for t in tokens)
+    curiosity_words = {
+        "why", "how", "what", "watch", "wait", "look", "listen",
+        "imagine", "guess", "secret", "truth", "never", "actually",
+        "finally", "surprise", "revealed", "reason", "believe",
+        "ever", "could", "would", "who", "where", "when", "which",
+        "mistake", "impossible", "unbelievable", "wild", "crazy",
+        "insane", "shocking", "breaking", "suddenly", "turns",
+        "thought", "proof", "except", "until", "secretly",
+    }
+    curiosity = sum(t in curiosity_words for t in tokens)
+    punctuation = sum(str(w.get("word", "")).count("?")
+                      + str(w.get("word", "")).count("!")
+                      for w in opening)
+    # ASR punctuation is inconsistent, so question syntax and direct
+    # address also count when the recognizer omits the question mark.
+    question_lead = bool(tokens and tokens[0] in {
+        "why", "how", "what", "who", "where", "when", "which",
+        "can", "could", "would", "did", "do", "does", "is", "are",
+        "was", "were", "have", "has", "will",
+    })
+    reaction = bool(tokens and tokens[0] in {
+        "wait", "stop", "look", "listen", "wow", "oh", "no", "here",
+        "this", "you",
+    })
+    score = 35 + min(30, energy * 10) + min(15, emotion * 5)
+    score += min(20, punctuation * 10) + min(20, curiosity * 5)
+    if question_lead:
+        score += 10
+    if reaction:
+        score += 8
+    if tokens and tokens[0] in {"wait", "look", "listen", "watch",
+                                "imagine", "guess", "stop"}:
+        score += 5
+    if len(opening) <= 9:
+        score += 5
+    return int(max(0, min(100, score)))
+
+
 def _extract_title_hook(win_words):
-    """Extractive title + hook: verbatim text from the window only."""
+    """Choose the strongest extractive sentence as title and hook.
+
+    Every output word is taken verbatim from this moment's transcript.
+    Punctuation, energy/emotion vocabulary and useful sentence length
+    help avoid titles taken from a bland opening.
+    """
     text = " ".join(w["word"] for w in win_words)
     sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
              if s.strip()]
-    punchy = next((s for s in sents
-                   if s.endswith("!") or s.endswith("?")), None)
-    title = punchy or (sents[0] if sents else "")
-    twords = title.split()
-    if len(twords) > 9:
-        title = " ".join(twords[:9])
-    title = title[:70].strip() or "Clip"
-    hook = " ".join(text.split()[:8])[:60].strip()
+    if not sents:
+        sents = [text.strip()] if text.strip() else []
+
+    def _sentence_score(sentence, position):
+        tokens = [_clean_word(t) for t in sentence.split()]
+        score = 4 if sentence.endswith("!") else (
+            3 if sentence.endswith("?") else 0)
+        score += 2 * min(3, sum(t in OFFLINE_ENERGY_WORDS for t in tokens))
+        score += 1.5 * min(2, sum(t in EMOTION_WORDS for t in tokens))
+        if 4 <= len(tokens) <= 18:
+            score += 1
+        # An opening line is preferable for a hook unless a later
+        # sentence has materially stronger energy or emotion signals.
+        return score + max(0, 5 - position * 2.5)
+
+    chosen = (max(enumerate(sents),
+                  key=lambda item: _sentence_score(item[1], item[0]))[1]
+              if sents else "")
+    twords = chosen.split()
+    title = " ".join(twords[:9])[:70].strip() or "Clip"
+    hook = " ".join(twords[:10])[:60].strip()
     return title, hook
+
+
+def _window_word_slice(words, starts, prefix_max_ends,
+                       window_start, window_end):
+    """Return transcript words intersecting a time window.
+
+    Starts are chronological. A prefix maximum of end times lets the
+    first search safely skip words that cannot overlap, even when ASR
+    timestamps overlap or end times are not themselves monotonic.
+    The end boundary is exclusive, matching the detector's old filter.
+    """
+    from bisect import bisect_left, bisect_right
+    if any(starts[i] > starts[i + 1]
+           for i in range(len(starts) - 1)):
+        return [w for w in words
+                if w["end"] > window_start and w["start"] < window_end]
+    left = bisect_right(prefix_max_ends, window_start)
+    right = bisect_left(starts, window_end)
+    return [w for w in words[left:right] if w["end"] > window_start]
+
+
+def _build_word_window_index(words):
+    """Build chronological starts and prefix-max ends for fast window slices."""
+    starts = [w["start"] for w in words]
+    prefix_max_ends = []
+    latest_end = float("-inf")
+    for word in words:
+        latest_end = max(latest_end, word["end"])
+        prefix_max_ends.append(latest_end)
+    return starts, prefix_max_ends
 
 
 def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
@@ -3197,6 +3786,17 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
     if not words or clip_max_s <= 0 or max_clips <= 0:
         return []
     dur = words[-1]["end"]
+    # Build monotonic timestamp indexes once. Candidate windows overlap
+    # heavily, so binary-searching their boundaries avoids an O(words)
+    # scan for every candidate while preserving exact boundary semantics.
+    word_starts, word_prefix_max_ends = _build_word_window_index(words)
+    window_cache = {}
+    def window_words(start, end):
+        key = (start, end)
+        if key not in window_cache:
+            window_cache[key] = _window_word_slice(
+                words, word_starts, word_prefix_max_ends, start, end)
+        return window_cache[key]
     # Candidate window lengths spanning the requested RANGE - the old
     # code used one fixed midpoint length, so every moment came out
     # the same size. Windows at min / mid / max lengths are scored
@@ -3223,8 +3823,7 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             candidates.append((max(0.0, dur - win_len), dur))
         prev_content = set()
         for ws, we in candidates:
-            win_words = [w for w in words
-                         if w["end"] > ws and w["start"] < we]
+            win_words = window_words(ws, we)
             if len(win_words) < 12:
                 prev_content = _content_words(win_words)
                 continue
@@ -3260,9 +3859,22 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             if e - s < 5:
                 prev_content = _content_words(win_words)
                 continue
+            _candidate = {"start": s, "end": e}
+            _snap_moment_boundaries(
+                _candidate, win_words, min_duration=clip_min_s,
+                max_duration=clip_max_s)
+            s, e = _candidate["start"], _candidate["end"]
+            if e - s < 5:
+                prev_content = _content_words(win_words)
+                continue
             virality, hook_s, flow_s, value_s, parts, sigs = \
                 _score_offline_window(win_words, prev_content, e - s,
                                       category=category)
+            # Keep novelty relative to the preceding scan window:
+            # update prev_content only after this candidate is scored.
+            quality = _subscores(
+                win_words, prev_content, e - s, category=category,
+                audio_level=_window_audio_level(audio_profile, s, e))
             prev_content = _content_words(win_words)
             # Huge Update: bodycam incident-type boost joins the
             # SELECTION ranking only (stored virality is untouched):
@@ -3271,7 +3883,7 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             tboost = (classify_incident_type(win_words)["boost"]
                       if category == "bodycam" else 0)
             scored.append((virality, s, e, win_words, hook_s, flow_s,
-                           value_s, parts, sigs, tboost))
+                           value_s, parts, sigs, tboost, quality))
 
     # Stage 1 visual signals join the offline ranking the same way
     # they join the built-in AI's (fail-silent): each candidate's
@@ -3283,8 +3895,8 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             prof = visual_profile(video_path, audio_profile)
             if prof:
                 for item in scored:
-                    vs, comps = visual_window_score(prof, item[1],
-                                                    item[2])
+                    vs, comps = visual_window_score(
+                        prof, item[1], item[2], category=category)
                     if vs is not None:
                         vis_map[(item[1], item[2])] = (
                             vs, comps, int(round(0.70 * item[0]
@@ -3293,25 +3905,39 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             vis_map = {}
 
     # non-max suppression: keep best-first, drop heavy overlaps
-    scored.sort(key=lambda x: vis_map.get(
-        (x[1], x[2]), (None, None, x[0]))[2] + x[-1], reverse=True)
+    scored.sort(key=lambda x: _moment_rank_score(
+        vis_map.get((x[1], x[2]), (None, None, x[0]))[2], x[-1])
+        + x[-2], reverse=True)
     picked = []
+    picked_content = []
     for item in scored:
-        _, s, e, *_rest = item
-        overlap = False
-        for ps, pe in [(p[1], p[2]) for p in picked]:
+        _, s, e, win_words, *_rest = item
+        content = _content_words(win_words)
+        duplicate = False
+        # Cache each selected transcript signature once. Candidate
+        # windows are numerous; recomputing every prior signature for
+        # every candidate made duplicate filtering needlessly expensive.
+        for prior, prior_content in zip(picked, picked_content):
+            ps, pe = prior[1], prior[2]
             inter = max(0.0, min(e, pe) - max(s, ps))
-            if inter > 0.3 * min(e - s, pe - ps):
-                overlap = True
+            overlap_ratio = inter / max(1e-9, min(e - s, pe - ps))
+            union = content | prior_content
+            similarity = (len(content & prior_content) / len(union)
+                          if union else 0.0)
+            if _moment_windows_duplicate(
+                    overlap_ratio, similarity,
+                    len(content), len(prior_content)):
+                duplicate = True
                 break
-        if not overlap:
+        if not duplicate:
             picked.append(item)
+            picked_content.append(content)
         if len(picked) >= max_clips:
             break
 
     moments = []
     for (virality, s, e, win_words, hook_s, flow_s, value_s,
-            parts, sigs, _tboost) in picked:
+            parts, sigs, _tboost, _quality) in picked:
         title, hook = _extract_title_hook(win_words)
         moments.append({
             "start": round(s, 2),
@@ -3343,7 +3969,12 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             audio_level=_window_audio_level(audio_profile,
                                             m["start"], m["end"]))
         prev_content = _content_words(mw)
-    moments.sort(key=lambda m: m["virality"], reverse=True)
+        m["_selection_score"] = _moment_rank_score(
+            m.get("combined_score", m["virality"]), m["scores"])
+    moments.sort(key=lambda m: m.get("_selection_score",
+                                     m["virality"]), reverse=True)
+    for m in moments:
+        m.pop("_selection_score", None)
     return moments
 
 
@@ -4042,6 +4673,15 @@ def _score_hook_sentence(sent):
         score += 5
     elif n > 26:
         score -= 8
+    # A hook has to land quickly. Whisper timestamps are available on
+    # extracted sentences, so prefer lines that can be delivered in a
+    # short opening beat without rejecting a genuinely strong payoff.
+    try:
+        duration = float(sent.get("end", 0)) - float(sent.get("start", 0))
+    except (TypeError, ValueError):
+        duration = 0
+    if duration > 0:
+        score -= min(20, max(0, round((duration - 4.0) * 2)))
     return max(5, min(97, round(score)))
 
 
@@ -4658,6 +5298,35 @@ def plan_is_empty(plan):
             and not plan.get("stabilize"))
 
 
+def _color_grade_filter(luma=115, contrast=40):
+    """Return a restrained adaptive SDR grade from measured source stats.
+
+    Dark footage receives a small midtone lift; bright footage gets a
+    gentle gamma pull-down. Saturation is kept close to neutral so skin
+    tones and already vivid sources are not pushed into clipping.
+    """
+    try:
+        lum = float(luma)
+    except (TypeError, ValueError, OverflowError):
+        lum = 115.0
+    try:
+        contrast_value = float(contrast)
+    except (TypeError, ValueError, OverflowError):
+        contrast_value = 40.0
+    if not __import__("math").isfinite(lum):
+        lum = 115.0
+    if not __import__("math").isfinite(contrast_value):
+        contrast_value = 40.0
+    lum = max(0.0, min(255.0, lum))
+    contrast_value = max(0.0, min(100.0, contrast_value))
+    brightness = max(-0.03, min(0.10, (115.0 - lum) * 0.0009))
+    gamma = max(0.94, min(1.07, 1.0 + (115.0 - lum) * 0.00055))
+    contrast_gain = 1.12 if contrast_value < 18 else 1.07
+    saturation = max(1.02, min(1.08, 1.08 - max(0.0, lum - 115.0) * 0.00035))
+    return (f"eq=contrast={contrast_gain:.2f}:brightness={brightness:.3f}:"
+            f"gamma={gamma:.3f}:saturation={saturation:.3f}")
+
+
 def build_enhance_passes(src, out_path, plan, a, quality_tier="maximum",
                          transforms_path=None):
     """Build the ffmpeg pass list for a plan. Returns a list of
@@ -4689,12 +5358,9 @@ def build_enhance_passes(src, out_path, plan, a, quality_tier="maximum",
         th = int(round(H * f / 2.0)) * 2
         vf.append(f"scale={tw}:{th}:flags=lanczos")
     if plan.get("colour"):
-        luma = (a or {}).get("luma", 115)
-        contrast_v = (a or {}).get("contrast", 40)
-        bright = max(-0.03, min(0.10, (115.0 - luma) * 0.0009))
-        cont = 1.12 if contrast_v < 18 else 1.07
-        vf.append(f"eq=contrast={cont:.2f}:brightness={bright:.3f}:"
-                  "saturation=1.10")
+        vf.append(_color_grade_filter(
+            (a or {}).get("luma", 115),
+            (a or {}).get("contrast", 40)))
     sh = plan.get("sharpen")
     if sh == "light":
         vf.append("unsharp=5:5:0.45:5:5:0.0")
@@ -5092,6 +5758,22 @@ def normalize_caption_params(params=None, style_name=None):
     return eff
 
 
+def _karaoke_duration_cs(start_s, end_s):
+    """ASS karaoke duration in centiseconds, rounded to nearest tick.
+
+    Truncating every word independently systematically shortens lines;
+    rounding keeps the word-by-word highlight closer to the ASR timing.
+    Invalid or zero-length words still receive the minimum visible tick.
+    """
+    try:
+        duration = float(end_s) - float(start_s)
+        if not __import__("math").isfinite(duration):
+            return 1
+    except (TypeError, ValueError, OverflowError):
+        return 1
+    return max(1, int(round(max(0.0, duration) * 100)))
+
+
 def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
               res=(1080, 1920), emojis=False, highlight=False,
               speaker_colors=None, hook_overlay=True, cta_text=None,
@@ -5369,7 +6051,7 @@ def build_ass(words, start_s, end_s, style_name, hook_text, out_path,
         for line in ([] if no_captions else _group_lines(win)):
             parts = []
             for w in line:
-                cs = max(1, int((w["end"] - w["start"]) * 100))
+                cs = _karaoke_duration_cs(w["start"], w["end"])
                 txt = _esc(w["word"])
                 if spk_cols is not None:
                     # speaker colors win over highlight - that IS the feature
@@ -6535,6 +7217,42 @@ def _sample_face_center(video_path, start, end, samples=5):
         return None
 
 
+def _measured_loudnorm_filter(stderr, target="loudnorm=I=-14:TP=-1:LRA=11"):
+    """Build a measured two-pass loudnorm filter, or return None.
+
+    FFmpeg emits N/A/-inf measurements for silent or extremely short
+    inputs. Those values are not valid measured_* options; use the
+    single-pass filter instead of constructing a command that fails.
+    """
+    raw = str(stderr or "")
+    end = raw.rfind("}")
+    start = raw.rfind("{", 0, end + 1)
+    if start < 0 or end <= start:
+        return None
+    try:
+        values = json.loads(raw[start:end + 1])
+        names = ("input_i", "input_tp", "input_lra",
+                 "input_thresh", "target_offset")
+        numbers = {}
+        for name in names:
+            value = float(values[name])
+            if not __import__("math").isfinite(value):
+                return None
+            numbers[name] = value
+        # FFmpeg's linear mode is only valid when the requested loudness
+        # range can be reached without violating the true-peak ceiling.
+        if numbers["input_lra"] <= 0:
+            return None
+        return (target
+                + f":measured_I={numbers['input_i']}"
+                + f":measured_TP={numbers['input_tp']}"
+                + f":measured_LRA={numbers['input_lra']}"
+                + f":measured_thresh={numbers['input_thresh']}"
+                + f":offset={numbers['target_offset']}:linear=true")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def _apply_audio_polish(clip_path, denoise=False):
     """Post-pass: loudness-normalise a rendered clip to the social
     platform target (-14 LUFS integrated, -1 dBTP, LRA 11), with an
@@ -6555,14 +7273,8 @@ def _apply_audio_polish(clip_path, denoise=False):
              "-f", "null", "-"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             text=True)
-        tail = r.stderr[r.stderr.rfind("{"):]
-        vals = json.loads(tail[:tail.rfind("}") + 1])
-        loud = (target
-                + f":measured_I={vals['input_i']}"
-                + f":measured_TP={vals['input_tp']}"
-                + f":measured_LRA={vals['input_lra']}"
-                + f":measured_thresh={vals['input_thresh']}"
-                + f":offset={vals['target_offset']}:linear=true")
+        if r.returncode == 0:
+            loud = _measured_loudnorm_filter(r.stderr, target) or target
     except Exception:  # noqa: BLE001 - fall back to single-pass
         loud = target
     tmp = clip_path + ".polish.mp4"
