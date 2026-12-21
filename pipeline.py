@@ -3254,7 +3254,7 @@ def _subscores(win_words, prev_content, win_dur, category="general",
                         "May open with missing context or stop mid-thought"),
                     "ending": (
                         "Clear final sentence or resolved payoff"
-                        if ending >= 70 else
+                        if ending >= 60 else
                         "May trail off, end on filler, or miss its payoff")},
         "platform": platform,
     }
