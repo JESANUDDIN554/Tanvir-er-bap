@@ -3611,27 +3611,28 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
         vis_map.get((x[1], x[2]), (None, None, x[0]))[2], x[-1])
         + x[-2], reverse=True)
     picked = []
+    picked_content = []
     for item in scored:
         _, s, e, win_words, *_rest = item
         content = _content_words(win_words)
         duplicate = False
-        for prior in picked:
-            ps, pe, prior_words = prior[1], prior[2], prior[3]
+        # Cache each selected transcript signature once. Candidate
+        # windows are numerous; recomputing every prior signature for
+        # every candidate made duplicate filtering needlessly expensive.
+        for prior, prior_content in zip(picked, picked_content):
+            ps, pe = prior[1], prior[2]
             inter = max(0.0, min(e, pe) - max(s, ps))
             overlap_ratio = inter / max(1e-9, min(e - s, pe - ps))
-            prior_content = _content_words(prior_words)
             union = content | prior_content
             similarity = (len(content & prior_content) / len(union)
                           if union else 0.0)
-            # Reject either strongly overlapping cuts or near-identical
-            # transcript material even when different window lengths
-            # make the temporal overlap ratio look deceptively small.
             if overlap_ratio > 0.30 or (
                     similarity >= 0.78 and overlap_ratio > 0.08):
                 duplicate = True
                 break
         if not duplicate:
             picked.append(item)
+            picked_content.append(content)
         if len(picked) >= max_clips:
             break
 
