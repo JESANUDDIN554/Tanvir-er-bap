@@ -3248,8 +3248,14 @@ def _subscores(win_words, prev_content, win_dur, category="general",
                     "retention": retention_reason,
                     "emotion": emotion_reason,
                     "story": story_reason,
-                    "context": ("Standalone sentence and context quality"),
-                    "ending": ("Final thought and ending quality")},
+                    "context": (
+                        "Self-contained sentence framing"
+                        if context >= 75 else
+                        "May open with missing context or stop mid-thought"),
+                    "ending": (
+                        "Clear final sentence or resolved payoff"
+                        if ending >= 70 else
+                        "May trail off, end on filler, or miss its payoff")},
         "platform": platform,
     }
     if c.get("confidence_available"):
@@ -3284,10 +3290,6 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
     if "confidence" in sub:
         moment["scores"]["confidence"] = sub["confidence"]
     moment["score_reasons"] = sub["reasons"]
-    moment["score_reasons"]["context"] = (
-        "Standalone context and sentence-boundary quality")
-    moment["score_reasons"]["ending"] = (
-        "Final seconds and terminal thought quality")
     moment["platform"] = sub["platform"]
     # Huge Update: incident-type tag from the same window's words
     # (transcript evidence only - see classify_incident_type).
