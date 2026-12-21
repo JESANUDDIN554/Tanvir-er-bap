@@ -1790,13 +1790,25 @@ _LOCAL_TRANSCRIPT_BUDGET = 48000  # rendered transcript chars per chunk
 
 
 def _local_transcript_chunks(words, max_chars=_LOCAL_TRANSCRIPT_BUDGET):
-    """Split words into consecutive spans whose transcript_text()
-    rendering stays within max_chars. Splits only on the same 12-word
-    line boundaries transcript_text() itself uses, so the [mm:ss]
-    markers stay exact."""
+    """Split transcript into bounded consecutive chunks at sentence lines.
+
+    Line boundaries mirror transcript_text(): sentence endings or
+    twelve words, whichever comes first. Timestamp markers therefore
+    remain exact and the prompt character budget includes each marker.
+    """
+    groups, group = [], []
+    for word in words:
+        group.append(word)
+        if (len(group) >= 12
+                or str(word.get("word", "")).rstrip().endswith(
+                    (".", "!", "?"))):
+            groups.append(group)
+            group = []
+    if group:
+        groups.append(group)
+
     chunks, cur, cur_len = [], [], 0
-    for i in range(0, len(words), 12):
-        group = words[i:i + 12]
+    for group in groups:
         start = group[0]["start"]
         line = (f"[{int(start // 60):02d}:{int(start % 60):02d}] "
                 + " ".join(w["word"] for w in group))
