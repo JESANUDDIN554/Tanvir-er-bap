@@ -10,7 +10,7 @@ class AccessibleMomentScoreBarsTests(unittest.TestCase):
         self.assertIn('role="meter"', source)
         self.assertIn('aria-valuemin="0"', source)
         self.assertIn('aria-valuemax="100"', source)
-        self.assertIn('Number(value) || 0', source)
+        self.assertIn('Number.isFinite(numeric)', source)
         self.assertIn('sbar("Retention"', source)
         self.assertIn('sbar("Emotion"', source)
 
