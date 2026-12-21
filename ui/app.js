@@ -1337,7 +1337,9 @@ function scoreBars(m) {
     + bar("Value", m.value_score ?? m.virality);
   const rs = m.score_reasons || {};
   const sbar = (label, value, why) => {
-    const score = Math.max(0, Math.min(100, Number(value) || 0));
+    const numeric = Number(value);
+    const score = Number.isFinite(numeric)
+      ? Math.max(0, Math.min(100, numeric)) : 0;
     const level = score >= 80 ? "" : score >= 60 ? "mid" : "low";
     return `<div class="vrow" title="${escapeHtml(why || "")}">
       <span>${label}</span>
