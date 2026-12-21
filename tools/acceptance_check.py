@@ -20,6 +20,52 @@ import time
 from pathlib import Path
 
 
+def summarize_caption_timing(words):
+    """Summarize valid word timing data without requiring pipeline imports."""
+    valid = [w for w in words if isinstance(w, dict)
+             and isinstance(w.get("start"), (int, float))
+             and isinstance(w.get("end"), (int, float))
+             and w["end"] > w["start"]]
+    durations = [w["end"] - w["start"] for w in valid]
+    gaps = [max(0.0, valid[i + 1]["start"] - valid[i]["end"])
+            for i in range(len(valid) - 1)]
+    return {"valid_word_count": len(valid),
+            "invalid_word_count": len(words) - len(valid),
+            "first_start_seconds": valid[0]["start"] if valid else None,
+            "last_end_seconds": valid[-1]["end"] if valid else None,
+            "mean_word_duration_seconds": round(sum(durations) / len(durations), 3) if durations else None,
+            "mean_gap_seconds": round(sum(gaps) / len(gaps), 3) if gaps else None}
+
+
+def summarize_moments(moments):
+    return [{"start_seconds": m.get("start"), "end_seconds": m.get("end"),
+             "duration_seconds": round(m["end"] - m["start"], 3),
+             "reason": m.get("reason") or m.get("title") or ""}
+            for m in moments if isinstance(m, dict)
+            and isinstance(m.get("start"), (int, float))
+            and isinstance(m.get("end"), (int, float)) and m["end"] > m["start"]]
+
+
+def _audio_loudness(video):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return {"status": "unavailable", "reason": "ffmpeg executable not found"}
+    try:
+        run = subprocess.run([ffmpeg, "-hide_banner", "-i", video, "-vn", "-af",
+                              "volumedetect", "-f", "null", "-"], capture_output=True,
+                             text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"status": "unavailable", "reason": str(exc)}
+    import re
+    output = run.stderr or ""
+    mean = re.search(r"mean_volume:\s*(-?[\d.]+) dB", output)
+    peak = re.search(r"max_volume:\s*(-?[\d.]+) dB", output)
+    if not mean:
+        return {"status": "unavailable", "reason": "No audio stream or loudness data found"}
+    return {"status": "measured", "mean_volume_db": float(mean.group(1)),
+            "peak_volume_db": float(peak.group(1)) if peak else None}
+
+
 def _iou(a, b):
     inter = max(0.0, min(a["end"], b["end"]) - max(a["start"], b["start"]))
     union = max(a["end"], b["end"]) - min(a["start"], b["start"])
@@ -111,16 +157,34 @@ def main():
     args = parser.parse_args()
 
     video = os.path.abspath(args.video)
-    if not os.path.isfile(video):
-        parser.error("video file does not exist: " + video)
-
-    import pipeline
     report = {
         "video": video,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "checks": {},
         "limitations": []
     }
+    if not os.path.isfile(video):
+        report["error"] = "Video file does not exist: " + video
+        report["checks"]["real_video_analysis"] = "unavailable"
+        report["audio_loudness"] = {"status": "unavailable", "reason": report["error"]}
+        output = os.path.abspath(args.output)
+        with open(output, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2, ensure_ascii=False)
+        print("Acceptance analysis unavailable: " + report["error"])
+        print("Report: " + output)
+        return 0
+    try:
+        import pipeline
+    except Exception as exc:
+        report["error"] = "Pipeline unavailable: " + str(exc)
+        report["audio_loudness"] = _audio_loudness(video)
+        output = os.path.abspath(args.output)
+        with open(output, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2, ensure_ascii=False)
+        print("Acceptance analysis unavailable: " + report["error"])
+        print("Report: " + output)
+        return 0
+    report["audio_loudness"] = _audio_loudness(video)
     try:
         report["video_info"] = {
             "width_height_fps": pipeline.probe_video(video),
@@ -138,10 +202,11 @@ def main():
             "first_word_time": words[0].get("start") if words else None,
             "last_word_time": words[-1].get("end") if words else None
         }
+        report["caption_timing"] = summarize_caption_timing(words)
         moments = pipeline.detect_moments_offline(
             words, args.min_clip, args.max_clip, max_clips=args.max_clips,
             category=args.category, video_path=video)
-        report["moments"] = moments
+        report["moments"] = summarize_moments(moments)
         report["checks"]["transcription_and_moment_detection"] = (
             "passed" if words and moments else "incomplete")
         if not words:

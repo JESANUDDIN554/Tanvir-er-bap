@@ -7195,8 +7195,15 @@ def _apply_audio_polish(clip_path, denoise=False):
              "-f", "null", "-"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             text=True)
+        if r.returncode != 0:
+            raise RuntimeError("loudness measurement failed")
         tail = r.stderr[r.stderr.rfind("{"):]
         vals = json.loads(tail[:tail.rfind("}") + 1])
+        required = ("input_i", "input_tp", "input_lra",
+                    "input_thresh", "target_offset")
+        if any(k not in vals or not math.isfinite(float(vals[k]))
+               for k in required):
+            raise ValueError("incomplete loudness measurements")
         loud = (target
                 + f":measured_I={vals['input_i']}"
                 + f":measured_TP={vals['input_tp']}"

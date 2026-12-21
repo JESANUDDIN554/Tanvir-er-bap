@@ -13,6 +13,21 @@ SPEC.loader.exec_module(acceptance)
 
 
 class AcceptanceRunnerTests(unittest.TestCase):
+    def test_caption_timing_summary_ignores_invalid_words(self):
+        result = acceptance.summarize_caption_timing([
+            {"start": 1, "end": 2}, {"start": 2.5, "end": 3.5},
+            {"start": 4, "end": 3}])
+        self.assertEqual(result["valid_word_count"], 2)
+        self.assertEqual(result["invalid_word_count"], 1)
+        self.assertEqual(result["mean_gap_seconds"], 0.5)
+
+    def test_moment_summary_reports_duration(self):
+        result = acceptance.summarize_moments([
+            {"start": 5, "end": 9, "title": "Good moment"},
+            {"start": 4, "end": 4}])
+        self.assertEqual(result, [{"start_seconds": 5, "end_seconds": 9,
+                                  "duration_seconds": 4, "reason": "Good moment"}])
+
     def test_temporal_match_uses_iou(self):
         before = [{"start": 10, "end": 30}]
         after = [{"start": 12, "end": 32}]
