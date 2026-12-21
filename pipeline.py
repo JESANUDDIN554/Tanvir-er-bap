@@ -2165,9 +2165,13 @@ def _clean_word(w):
 
 
 def _content_words(win_words):
-    return {_clean_word(w["word"]) for w in win_words
-            if len(_clean_word(w["word"])) > 2
-            and _clean_word(w["word"]) not in _OFFLINE_STOPWORDS}
+    """Return a normalized content signature with one clean per word."""
+    content = set()
+    for word in win_words:
+        token = _clean_word(word["word"])
+        if len(token) > 2 and token not in _OFFLINE_STOPWORDS:
+            content.add(token)
+    return content
 
 
 def _moment_windows_duplicate(overlap_ratio, similarity):
