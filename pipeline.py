@@ -3083,7 +3083,11 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
         "emotion": sub["emotion"],
         "story": sub["story"],
     }
+    sub["context"] = _context_quality(win_words)
+    moment["scores"]["context"] = sub["context"]
     moment["score_reasons"] = sub["reasons"]
+    moment["score_reasons"]["context"] = (
+        "Standalone context and sentence-boundary quality")
     moment["platform"] = sub["platform"]
     # Huge Update: incident-type tag from the same window's words
     # (transcript evidence only - see classify_incident_type).
@@ -3091,19 +3095,58 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
     return moment
 
 
+def _context_quality(win_words):
+    """Estimate whether a transcript window is understandable on its own.
+
+    Rewards complete sentence boundaries and a resolved ending; gently
+    penalizes windows that open with a dangling connector/pronoun or
+    stop mid-thought. This is deliberately lexical and deterministic.
+    """
+    if not win_words:
+        return 0
+    first = str(win_words[0].get("word", "")).strip().lower()
+    last = str(win_words[-1].get("word", "")).strip()
+    score = 55.0
+    if first[:1].isupper():
+        score += 8
+    if first.rstrip(",.!?;:") in {
+            "and", "but", "because", "so", "although", "which",
+            "that", "then", "also", "however"}:
+        score -= 16
+    if first.rstrip(",.!?;:") in {
+            "he", "she", "it", "they", "this", "that", "these",
+            "those", "we", "you"}:
+        score -= 8
+    if last.endswith((".", "!", "?")):
+        score += 20
+    elif last.endswith((",", ";", ":")):
+        score -= 10
+    # A final connective usually means the payoff is outside the clip.
+    if last.rstrip(",.!?;:").lower() in {
+            "because", "and", "but", "if", "when", "although",
+            "so", "which", "that", "to"}:
+        score -= 18
+    # Prefer windows containing a sentence boundary over one long,
+    # unbroken fragment, without rewarding punctuation spam.
+    boundaries = sum(1 for w in win_words
+                     if str(w.get("word", "")).rstrip().endswith(
+                         (".", "!", "?")))
+    score += min(12, boundaries * 3)
+    return int(max(0, min(100, round(score))))
+
+
 def _moment_rank_score(base_score, subscores):
-    """Blend the primary model/visual score with transcript quality.
+    """Blend model/visual score with hooks, story and standalone context.
 
     Ranking-only: the published virality score is never rewritten.
-    A modest 28% transcript-quality contribution rewards hooks,
-    retention, emotion and narrative completeness without allowing
-    a single keyword to dominate the model's judgement.
+    Context is measured from the actual transcript window.
     """
     quality = (
-        0.30 * float(subscores.get("hook", 50))
-        + 0.25 * float(subscores.get("retention", 50))
-        + 0.20 * float(subscores.get("emotion", 50))
-        + 0.25 * float(subscores.get("story", 50))
+        0.24 * float(subscores.get("hook", 50))
+        + 0.20 * float(subscores.get("retention", 50))
+        + 0.16 * float(subscores.get("emotion", 50))
+        + 0.20 * float(subscores.get("story", 50))
+        + 0.20 * float(subscores.get("context", 50))
     )
     return int(round(0.72 * float(base_score) + 0.28 * quality))
 
