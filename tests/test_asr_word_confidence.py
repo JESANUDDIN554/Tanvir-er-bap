@@ -40,7 +40,9 @@ class AsrWordConfidenceTests(unittest.TestCase):
         self.assertLess(low["retention"], legacy["retention"])
 
     def test_legacy_transcripts_keep_neutral_confidence(self):
-        words = [{"word": "Today"}, {"word": "we"}, {"word": "begin."}]
+        words = [{"word": "Today", "start": 0.0, "end": 0.2},
+                 {"word": "we", "start": 0.2, "end": 0.4},
+                 {"word": "begin.", "start": 0.4, "end": 0.8}]
         components = pipeline._window_components(words, set(), 1.0)
         self.assertEqual(components["confidence_score"], 100.0)
         bounded = pipeline._bound_transcribed_words(
