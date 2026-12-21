@@ -2036,16 +2036,31 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
                      and local_ai.vision_ready())
     pick_limit = max_clips * 3 if vision_on else max_clips
     picked = []
+    picked_content = []
+    moment_content = {
+        id(m): _content_words([
+            w for w in words
+            if w["end"] > m["start"] and w["start"] < m["end"]])
+        for m in moments
+    }
     for m in moments:
         s, e = m["start"], m["end"]
-        overlap = False
-        for p in picked:
-            inter = max(0.0, min(e, p["end"]) - max(s, p["start"]))
-            if inter > 0.3 * min(e - s, p["end"] - p["start"]):
-                overlap = True
+        content = moment_content[id(m)]
+        duplicate = False
+        for prior, prior_content in zip(picked, picked_content):
+            inter = max(0.0, min(e, prior["end"])
+                        - max(s, prior["start"]))
+            overlap_ratio = inter / max(
+                1e-9, min(e - s, prior["end"] - prior["start"]))
+            union = content | prior_content
+            similarity = (len(content & prior_content) / len(union)
+                          if union else 0.0)
+            if _moment_windows_duplicate(overlap_ratio, similarity):
+                duplicate = True
                 break
-        if not overlap:
+        if not duplicate:
             picked.append(m)
+            picked_content.append(content)
         if len(picked) >= pick_limit:
             break
     for m in picked:
@@ -2129,6 +2144,12 @@ def _content_words(win_words):
     return {_clean_word(w["word"]) for w in win_words
             if len(_clean_word(w["word"])) > 2
             and _clean_word(w["word"]) not in _OFFLINE_STOPWORDS}
+
+
+def _moment_windows_duplicate(overlap_ratio, similarity):
+    """Whether two candidate moments are redundant in time or content."""
+    return (overlap_ratio > 0.30
+            or (similarity >= 0.78 and overlap_ratio > 0.08))
 
 
 def _window_components(win_words, prev_content, win_dur, lexicon=None):
@@ -3626,8 +3647,7 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             union = content | prior_content
             similarity = (len(content & prior_content) / len(union)
                           if union else 0.0)
-            if overlap_ratio > 0.30 or (
-                    similarity >= 0.78 and overlap_ratio > 0.08):
+            if _moment_windows_duplicate(overlap_ratio, similarity):
                 duplicate = True
                 break
         if not duplicate:
