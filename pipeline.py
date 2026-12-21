@@ -3086,15 +3086,45 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
         "story": sub["story"],
     }
     sub["context"] = _context_quality(win_words)
+    sub["ending"] = _ending_quality(win_words)
     moment["scores"]["context"] = sub["context"]
+    moment["scores"]["ending"] = sub["ending"]
     moment["score_reasons"] = sub["reasons"]
     moment["score_reasons"]["context"] = (
         "Standalone context and sentence-boundary quality")
+    moment["score_reasons"]["ending"] = (
+        "Final seconds and terminal thought quality")
     moment["platform"] = sub["platform"]
     # Huge Update: incident-type tag from the same window's words
     # (transcript evidence only - see classify_incident_type).
     moment["incident_type"] = classify_incident_type(win_words)
     return moment
+
+
+def _ending_quality(win_words):
+    """Score whether the final spoken seconds deliver a clean landing."""
+    if not win_words:
+        return 0
+    tail = win_words[-12:]
+    last = str(tail[-1].get("word", "")).strip()
+    token = _clean_word(last)
+    score = 45
+    if last.endswith(("!", "?")):
+        score += 25
+    elif last.endswith("."):
+        score += 20
+    elif last.endswith((",", ";", ":")):
+        score -= 12
+    if token in {"because", "and", "but", "if", "when", "although",
+                 "so", "which", "that", "to", "with", "of"}:
+        score -= 25
+    if token in {"finally", "therefore", "exactly", "done", "yes",
+                 "no", "wow"}:
+        score += 12
+    if any(str(w.get("word", "")).strip().endswith((".", "!", "?"))
+           for w in tail[:-1]):
+        score += 8
+    return int(max(0, min(100, score)))
 
 
 def _context_quality(win_words):
@@ -3144,11 +3174,12 @@ def _moment_rank_score(base_score, subscores):
     Context is measured from the actual transcript window.
     """
     quality = (
-        0.24 * float(subscores.get("hook", 50))
-        + 0.20 * float(subscores.get("retention", 50))
-        + 0.16 * float(subscores.get("emotion", 50))
-        + 0.20 * float(subscores.get("story", 50))
-        + 0.20 * float(subscores.get("context", 50))
+        0.22 * float(subscores.get("hook", 50))
+        + 0.18 * float(subscores.get("retention", 50))
+        + 0.14 * float(subscores.get("emotion", 50))
+        + 0.18 * float(subscores.get("story", 50))
+        + 0.14 * float(subscores.get("context", 50))
+        + 0.14 * float(subscores.get("ending", 50))
     )
     return int(round(0.72 * float(base_score) + 0.28 * quality))
 
