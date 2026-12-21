@@ -2909,8 +2909,8 @@ def _vision_prompt_for_category(category, n, title):
     return (
         "You are the vision checker for a short-form video editor. "
         f"The {n} images are frames sampled in order across one "
-        f"candidate moment from {label} content (title: "
-        f"\\"{str(title)[:60]}\\"). Focus: {focus} "
+        f"candidate moment from {label} content titled "
+        f"{str(title)[:60]}. Focus: {focus} "
         "Judge only what is visible in the frames; do not infer events "
         "or facts that are not shown. Score visual_strength from 0 to "
         "100: 90+ is a highly compelling visual moment, 50 is ordinary "
@@ -2919,8 +2919,8 @@ def _vision_prompt_for_category(category, n, title):
         "outros should score low. best_frame_index is the 0-based index "
         "of the single most visually compelling frame. Reply with only "
         "this JSON object: "
-        "{{\\"visual_strength\\": 0, \\"best_frame_index\\": 0, "
-        "\\"reason\\": \\"at most 12 words\\"}}"
+        "{\\"visual_strength\\": 0, \\"best_frame_index\\": 0, "
+        "\\"reason\\": \\"at most 12 words\\"}"
     )
 
 
