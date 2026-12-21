@@ -8,6 +8,7 @@ All code is original, written for this project.
 """
 
 import hashlib
+import math
 import json
 import os
 import re
