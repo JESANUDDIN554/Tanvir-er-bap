@@ -1341,7 +1341,11 @@ function scoreBars(m) {
     <div class="vbar"><div class="vfill ${v >= 80 ? "" : v >= 60 ? "mid" : "low"}" data-w="${v}" style="width:0%"></div></div>
     <b>${v}</b></div>`;
   return sbar("Hook", s.hook, rs.hook) + sbar("Keep", s.retention, rs.retention)
-    + sbar("Emot", s.emotion, rs.emotion) + sbar("Story", s.story, rs.story);
+    + sbar("Emot", s.emotion, rs.emotion) + sbar("Story", s.story, rs.story)
+    + (Number.isFinite(Number(s.context))
+      ? sbar("Context", s.context, rs.context) : "")
+    + (Number.isFinite(Number(s.ending))
+      ? sbar("Ending", s.ending, rs.ending) : "");
 }
 function platformTag(m) {
   const p = m && m.platform;
