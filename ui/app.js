@@ -1352,7 +1352,9 @@ function scoreBars(m) {
     + (Number.isFinite(Number(s.context))
       ? sbar("Context", s.context, rs.context) : "")
     + (Number.isFinite(Number(s.ending))
-      ? sbar("Ending", s.ending, rs.ending) : "");
+      ? sbar("Ending", s.ending, rs.ending) : "")
+    + (Number.isFinite(Number(s.confidence))
+      ? sbar("ASR confidence", s.confidence, rs.confidence) : "");
 }
 function platformTag(m) {
   const p = m && m.platform;
