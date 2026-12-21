@@ -358,10 +358,17 @@ def encode_args_for(preset, crf, force_cpu=False):
     if _encoder_choice(force_cpu) == "gpu":
         _ENC_TLS.attempted_gpu = True
         p, cq = _nvenc_for_pair(preset, crf)
+        # AQ + lookahead preserve fine texture and reduce block/banding
+        # artefacts in dark gradients. Keep the CPU path perceptually
+        # aligned with x264's own adaptive quantisation and lookahead.
         return ["-c:v", "h264_nvenc", "-preset", p, "-rc", "vbr",
-                "-cq", cq, "-b:v", "0", "-threads", th,
-                "-pix_fmt", "yuv420p"]
+                "-cq", cq, "-b:v", "0", "-rc-lookahead", "32",
+                "-spatial_aq", "1", "-temporal_aq", "1",
+                "-aq-strength", "8", "-bf", "3", "-g", "240",
+                "-threads", th, "-pix_fmt", "yuv420p"]
     return ["-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+            "-rc-lookahead", "40", "-aq-mode", "3", "-aq-strength", "1.0",
+            "-psy-rd", "1.0:0.15", "-bf", "3", "-g", "240",
             "-threads", th, "-pix_fmt", "yuv420p"]
 
 
@@ -396,7 +403,10 @@ def cpu_version_of(cmd):
         th = seg[seg.index("-threads") + 1] if "-threads" in seg else \
             str(render_thread_cap())
         x264 = ["-c:v", "libx264", "-preset", pair[0], "-crf", pair[1],
-                "-threads", th, "-pix_fmt", "yuv420p"]
+                "-rc-lookahead", "40", "-aq-mode", "3",
+                "-aq-strength", "1.0", "-psy-rd", "1.0:0.15",
+                "-bf", "3", "-g", "240", "-threads", th,
+                "-pix_fmt", "yuv420p"]
         return list(cmd[:i]) + x264 + list(cmd[j + 2:])
     except (ValueError, IndexError):
         return None
