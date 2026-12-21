@@ -1733,7 +1733,8 @@ def transcript_text(words):
             start = w["start"]
         cur.append(w["word"])
         # break line roughly every 12 words
-        if len(cur) >= 12:
+        if (len(cur) >= 12
+                or cur[-1].rstrip().endswith((".", "!", "?"))):
             lines.append(f"[{int(start // 60):02d}:{int(start % 60):02d}] "
                          + " ".join(cur))
             cur, start = [], None
