@@ -12,6 +12,15 @@ class EndingQualityTests(unittest.TestCase):
         self.assertGreater(pipeline._ending_quality(complete),
                            pipeline._ending_quality(dangling))
 
+    def test_trailing_filler_or_article_is_penalized(self):
+        clean = [{"word": "we"}, {"word": "finished."}]
+        filler = [{"word": "we"}, {"word": "finished"}, {"word": "um"}]
+        dangling = [{"word": "we"}, {"word": "finished"}, {"word": "the"}]
+        self.assertGreater(pipeline._ending_quality(clean),
+                           pipeline._ending_quality(filler))
+        self.assertGreater(pipeline._ending_quality(clean),
+                           pipeline._ending_quality(dangling))
+
     def test_empty_ending_is_zero(self):
         self.assertEqual(pipeline._ending_quality([]), 0)
 
