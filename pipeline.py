@@ -2255,6 +2255,7 @@ def _window_components(win_words, prev_content, win_dur, lexicon=None):
         "caps": caps, "caps_score": caps_score,
         "novelty_score": novelty_score,
         "confidence_score": confidence_score,
+        "confidence_available": bool(probabilities),
         "silence": silence, "silence_pen": silence_pen,
         "filler_dur": filler_dur, "filler_pen": filler_pen,
     }
@@ -3209,16 +3210,22 @@ def _subscores(win_words, prev_content, win_dur, category="general",
                     "why": "Longer, steadier moment - fits Facebook "
                            "Reels' longer watch sessions."}
 
-    return {"hook": hook, "retention": retention, "emotion": emotion,
-            "story": story, "context": context, "ending": ending,
-            "reasons": {"hook": hook_reason,
-                        "retention": retention_reason,
-                        "emotion": emotion_reason,
-                        "story": story_reason,
-                        "context": ("Standalone sentence and context "
-                                    "quality"),
-                        "ending": ("Final thought and ending quality")},
-            "platform": platform}
+    result = {
+        "hook": hook, "retention": retention, "emotion": emotion,
+        "story": story, "context": context, "ending": ending,
+        "reasons": {"hook": hook_reason,
+                    "retention": retention_reason,
+                    "emotion": emotion_reason,
+                    "story": story_reason,
+                    "context": ("Standalone sentence and context quality"),
+                    "ending": ("Final thought and ending quality")},
+        "platform": platform,
+    }
+    if c.get("confidence_available"):
+        result["confidence"] = int(round(c["confidence_score"]))
+        result["reasons"]["confidence"] = (
+            "Mean faster-whisper word probability")
+    return result
 
 
 def _attach_subscores(moment, win_words, prev_content, win_dur,
@@ -3243,6 +3250,8 @@ def _attach_subscores(moment, win_words, prev_content, win_dur,
     sub["ending"] = _ending_quality(win_words)
     moment["scores"]["context"] = sub["context"]
     moment["scores"]["ending"] = sub["ending"]
+    if "confidence" in sub:
+        moment["scores"]["confidence"] = sub["confidence"]
     moment["score_reasons"] = sub["reasons"]
     moment["score_reasons"]["context"] = (
         "Standalone context and sentence-boundary quality")
