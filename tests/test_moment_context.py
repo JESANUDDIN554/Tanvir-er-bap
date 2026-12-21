@@ -21,6 +21,14 @@ class ContextAwareMomentTests(unittest.TestCase):
         self.assertGreater(pipeline._moment_rank_score(70, stronger),
                            pipeline._moment_rank_score(70, base))
 
+    def test_filler_led_window_has_weaker_context(self):
+        clean = [{"word": "Today"}, {"word": "we"},
+                 {"word": "begin."}]
+        filler = [{"word": "Um,"}, {"word": "you"},
+                  {"word": "know"}, {"word": "begin."}]
+        self.assertGreater(pipeline._context_quality(clean),
+                           pipeline._context_quality(filler))
+
     def test_context_quality_is_bounded(self):
         self.assertGreaterEqual(pipeline._context_quality([]), 0)
         words = [{"word": "because,"}] * 20
