@@ -3010,7 +3010,8 @@ def _subscores(win_words, prev_content, win_dur, category="general",
     def _hits(hits, n=3):
         return ", ".join(sorted(set(hits))[:n])
 
-    hook_bits = []
+    hook_bits = [f"first-seconds opening quality "
+                 f"{_opening_quality(win_words)}/100"]
     if c["punct"]:
         hook_bits.append(f"{c['punct']} question/exclamation marks")
     if c["energy_hits"]:
@@ -3463,7 +3464,7 @@ def _extract_title_hook(win_words):
     if not sents:
         sents = [text.strip()] if text.strip() else []
 
-    def _sentence_score(sentence):
+    def _sentence_score(sentence, position):
         tokens = [_clean_word(t) for t in sentence.split()]
         score = 4 if sentence.endswith("!") else (
             3 if sentence.endswith("?") else 0)
@@ -3471,9 +3472,13 @@ def _extract_title_hook(win_words):
         score += 1.5 * min(2, sum(t in EMOTION_WORDS for t in tokens))
         if 4 <= len(tokens) <= 18:
             score += 1
-        return score
+        # An opening line is preferable for a hook unless a later
+        # sentence has materially stronger energy or emotion signals.
+        return score + max(0, 5 - position * 2.5)
 
-    chosen = max(sents, key=_sentence_score) if sents else ""
+    chosen = (max(enumerate(sents),
+                  key=lambda item: _sentence_score(item[1], item[0]))[1]
+              if sents else "")
     twords = chosen.split()
     title = " ".join(twords[:9])[:70].strip() or "Clip"
     hook = " ".join(twords[:10])[:60].strip()
