@@ -9,6 +9,7 @@ class MomentScoreUiTests(unittest.TestCase):
                   / "ui" / "app.js").read_text(encoding="utf-8")
         self.assertIn('sbar("Context", s.context, rs.context)', source)
         self.assertIn('sbar("Ending", s.ending, rs.ending)', source)
+        self.assertIn('sbar("ASR confidence", s.confidence, rs.confidence)', source)
 
 
 if __name__ == "__main__":
