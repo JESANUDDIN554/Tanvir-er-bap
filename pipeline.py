@@ -1206,7 +1206,7 @@ def _segment_word_dicts(seg):
                 continue
             try:
                 start, end = float(word.start), float(word.end)
-            except (AttributeError, TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError, OverflowError):
                 continue
             record = {"start": start, "end": end, "word": token}
             try:
@@ -1226,7 +1226,7 @@ def _segment_word_dicts(seg):
         return out
     try:
         start, end = float(seg.start), float(seg.end)
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return out
     duration = end - start
     if duration <= 0:
