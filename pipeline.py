@@ -4731,6 +4731,9 @@ def build_enhance_passes(src, out_path, plan, a, quality_tier="maximum",
         vf.append(_color_grade_filter(
             (a or {}).get("luma", 115),
             (a or {}).get("contrast", 40)))
+        # Gentle debanding after grading smooths quantised dark gradients
+        # without applying a global blur to ungraded source footage.
+        vf.append("gradfun=strength=0.8:radius=16")
     sh = plan.get("sharpen")
     if sh == "light":
         vf.append("unsharp=5:5:0.45:5:5:0.0")
