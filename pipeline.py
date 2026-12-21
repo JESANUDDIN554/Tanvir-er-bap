@@ -4692,7 +4692,12 @@ def _color_grade_filter(luma=115, contrast=40):
     brightness = max(-0.03, min(0.10, (115.0 - lum) * 0.0009))
     gamma = max(0.94, min(1.07, 1.0 + (115.0 - lum) * 0.00055))
     contrast_gain = 1.12 if contrast_value < 18 else 1.07
-    saturation = max(1.02, min(1.08, 1.08 - max(0.0, lum - 115.0) * 0.00035))
+    # Keep saturation very close to neutral: a restrained luminance-
+    # adaptive lift avoids washing out dark footage without pushing skin
+    # reds/oranges into the over-saturated look common to global grades.
+    saturation = max(0.99, min(1.035,
+                              1.015 + max(-40.0, min(40.0,
+                                                   115.0 - lum)) * 0.00025))
     return (f"eq=contrast={contrast_gain:.2f}:brightness={brightness:.3f}:"
             f"gamma={gamma:.3f}:saturation={saturation:.3f}")
 
