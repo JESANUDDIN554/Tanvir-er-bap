@@ -1243,10 +1243,16 @@ def _bound_transcribed_words(words, audio_dur):
         if not token:
             continue
         try:
-            start = max(0.0, float(item["start"]))
-            end = min(duration, float(item["end"]))
-        except (KeyError, TypeError, ValueError):
+            raw_start = float(item["start"])
+            raw_end = float(item["end"])
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
+        # Reject non-finite timestamps explicitly: NaN bypasses ordinary
+        # range comparisons and can poison every downstream window index.
+        if not math.isfinite(raw_start) or not math.isfinite(raw_end):
+            continue
+        start = max(0.0, raw_start)
+        end = min(duration, raw_end)
         if start >= duration or end <= start:
             continue
         bounded.append({"start": start, "end": end, "word": token})
