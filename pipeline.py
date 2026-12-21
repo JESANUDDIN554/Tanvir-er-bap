@@ -3006,6 +3006,8 @@ def _subscores(win_words, prev_content, win_dur, category="general",
     if key != "general":
         story += cat["lex_bias"]["story"] * c["lex_score"] / 100.0
     story = clamp(story)
+    context = _context_quality(win_words)
+    ending = _ending_quality(win_words)
 
     # -- reasons: name the strongest measured driver of each number.
     def _hits(hits, n=3):
@@ -3088,11 +3090,14 @@ def _subscores(win_words, prev_content, win_dur, category="general",
                            "Reels' longer watch sessions."}
 
     return {"hook": hook, "retention": retention, "emotion": emotion,
-            "story": story,
+            "story": story, "context": context, "ending": ending,
             "reasons": {"hook": hook_reason,
                         "retention": retention_reason,
                         "emotion": emotion_reason,
-                        "story": story_reason},
+                        "story": story_reason,
+                        "context": ("Standalone sentence and context "
+                                    "quality"),
+                        "ending": ("Final thought and ending quality")},
             "platform": platform}
 
 
