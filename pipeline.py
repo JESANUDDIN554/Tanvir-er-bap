@@ -3247,6 +3247,17 @@ def _ending_quality(win_words):
     if token in {"because", "and", "but", "if", "when", "although",
                  "so", "which", "that", "to", "with", "of"}:
         score -= 25
+    elif token in {"the", "a", "an", "for", "on", "in", "at", "as",
+                   "by", "from", "about", "into", "over", "under",
+                   "is", "are", "was", "were", "be", "been", "being",
+                   "has", "have", "had", "do", "does", "did", "can",
+                   "could", "would", "should", "will", "may", "might"}:
+        score -= 12
+    tail_tokens = [_clean_word(w.get("word", "")) for w in tail]
+    if token in FILLERS:
+        score -= 15
+    if len(tail_tokens) >= 2 and tuple(tail_tokens[-2:]) in FILLER_PHRASES:
+        score -= 18
     if token in {"finally", "therefore", "exactly", "done", "yes",
                  "no", "wow"}:
         score += 12
