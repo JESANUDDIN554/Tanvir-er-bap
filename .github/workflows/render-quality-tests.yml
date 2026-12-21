@@ -1,0 +1,27 @@
+name: Render quality regression tests
+
+on:
+  push:
+    branches: [claude-upgrade]
+    paths:
+      - "pipeline.py"
+      - "facetrack.py"
+      - "tests/**"
+      - ".github/workflows/render-quality-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render-quality-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip numpy requests
+      - name: Run render quality regression tests
+        run: python -m unittest discover -s tests -p "test_render_*.py" -v
