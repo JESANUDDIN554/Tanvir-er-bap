@@ -2115,7 +2115,7 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             category=category,
             audio_level=_window_audio_level(audio_profile,
                                             m["start"], m["end"]))
-        prev_content = moment_content.get(id(m), _content_words(ww))
+        prev_content = moment_content[id(m)]
     for m in picked:
         m.pop("_selection_score", None)
     if progress_cb:
