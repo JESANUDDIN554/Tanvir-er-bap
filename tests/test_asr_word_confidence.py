@@ -43,6 +43,9 @@ class AsrWordConfidenceTests(unittest.TestCase):
         words = [{"word": "Today"}, {"word": "we"}, {"word": "begin."}]
         components = pipeline._window_components(words, set(), 1.0)
         self.assertEqual(components["confidence_score"], 100.0)
+        bounded = pipeline._bound_transcribed_words(
+            [{"start": 0, "end": 1, "word": "legacy"}], 2)
+        self.assertNotIn("probability", bounded[0])
 
 
 if __name__ == "__main__":
