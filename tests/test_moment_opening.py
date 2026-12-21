@@ -39,6 +39,22 @@ class OpeningQualityTests(unittest.TestCase):
     def test_empty_opening_is_zero(self):
         self.assertEqual(pipeline._opening_quality([]), 0)
 
+    def test_question_led_opening_without_punctuation_gets_question_bonus(self):
+        plain = [{"word": w, "start": i * 0.3}
+                 for i, w in enumerate("Today we discuss a problem".split())]
+        question = [{"word": w, "start": i * 0.3}
+                    for i, w in enumerate("Why did that happen today".split())]
+        self.assertGreater(pipeline._opening_quality(question),
+                           pipeline._opening_quality(plain))
+
+    def test_surprising_and_reaction_openings_score_higher(self):
+        neutral = [{"word": w, "start": i * 0.3}
+                   for i, w in enumerate("We are going to explain this".split())]
+        surprising = [{"word": w, "start": i * 0.3}
+                      for i, w in enumerate("Wait this is unbelievable".split())]
+        self.assertGreater(pipeline._opening_quality(surprising),
+                           pipeline._opening_quality(neutral))
+
 
 if __name__ == "__main__":
     unittest.main()

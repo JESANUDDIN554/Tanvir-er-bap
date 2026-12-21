@@ -1312,6 +1312,18 @@ $("findInput").addEventListener("keydown", (e) => {
 
 /* ---------------- moments list ---------------- */
 function badgeClass(v) { return v >= 80 ? "" : v >= 60 ? "mid" : "low"; }
+function momentQualitySummary(m) {
+  const scores = (m && m.scores) || {};
+  return ["context", "ending"].map((key) => {
+    const numeric = Number(scores[key]);
+    const available = scores[key] !== undefined && scores[key] !== null
+      && Number.isFinite(numeric);
+    const value = available ? Math.max(0, Math.min(100, numeric)) : null;
+    const level = value === null ? "unrated" : value >= 80 ? "" : value >= 60 ? "mid" : "low";
+    const label = key === "context" ? "Context" : "Ending";
+    return `<span class="moment-quality ${level}" aria-label="${label} quality ${value === null ? "not rated" : value + " out of 100"}"><span>${label}</span><b>${value === null ? "—" : value}</b></span>`;
+  }).join("");
+}
 /* Score-explanation chips: measured transcript signals behind a
    moment's scores (pace / energy / hooks / novelty + penalties). */
 function sigChips(m) {
@@ -1497,6 +1509,7 @@ function renderMoments(moments) {
           <button type="button" class="moment-toggle" aria-label="Show details">▾</button>
         </div>
         <div class="moment-meta">${fmtTime(m.start)} → ${fmtTime(m.end)} · ${Math.round(m.end - m.start)}s</div>
+        <div class="moment-quality-summary">${momentQualitySummary(m)}</div>
         <div class="moment-detail hidden">
           <div class="moment-tags">${tags} ${platformTag(m)}${incidentTag(m)}</div>
           <div class="moment-hook">${escapeHtml(m.hook)}</div>

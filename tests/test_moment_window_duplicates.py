@@ -17,6 +17,12 @@ class MomentWindowDuplicateTests(unittest.TestCase):
         self.assertTrue(pipeline._moment_windows_duplicate(
             0.0, 0.95, content_size=8, prior_content_size=9))
 
+    def test_near_identical_content_with_extra_framing_is_duplicate(self):
+        # Jaccard is only 6/10, but almost all of the shorter signature
+        # occurs in the longer one.
+        self.assertTrue(pipeline._moment_windows_duplicate(
+            0.0, 0.60, content_size=6, prior_content_size=10))
+
     def test_short_matching_signature_needs_overlap(self):
         self.assertFalse(pipeline._moment_windows_duplicate(
             0.0, 1.0, content_size=2, prior_content_size=2))

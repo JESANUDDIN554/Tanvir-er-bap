@@ -24,6 +24,16 @@ class MomentScoreRobustnessTests(unittest.TestCase):
         self.assertGreater(pipeline._moment_rank_score(70, strong),
                            pipeline._moment_rank_score(70, weak))
 
+    def test_requested_editorial_signals_outweigh_retention_and_ending(self):
+        base = {"hook": 50, "retention": 50, "emotion": 50,
+                "story": 50, "context": 50, "ending": 50}
+        editorial = dict(base, hook=90, emotion=90, story=90, context=90)
+        supporting = dict(base, retention=100, ending=100)
+        neutral_rank = pipeline._moment_rank_score(60, base)
+        self.assertGreater(
+            pipeline._moment_rank_score(60, editorial) - neutral_rank,
+            pipeline._moment_rank_score(60, supporting) - neutral_rank)
+
 
 if __name__ == "__main__":
     unittest.main()

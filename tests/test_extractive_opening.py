@@ -4,6 +4,13 @@ import pipeline
 
 
 class ExtractiveOpeningTests(unittest.TestCase):
+    def test_hook_score_prefers_a_quick_delivery(self):
+        words = [{"word": "Why?", "start": 0, "end": 2}]
+        quick = {"text": "Why?", "words": words, "start": 0, "end": 2}
+        drawn_out = dict(quick, end=11)
+        self.assertGreater(pipeline._score_hook_sentence(quick),
+                           pipeline._score_hook_sentence(drawn_out))
+
     def test_early_sentence_wins_when_later_line_is_only_slightly_stronger(self):
         words = [
             {"word": "Today"}, {"word": "we"}, {"word": "begin."},

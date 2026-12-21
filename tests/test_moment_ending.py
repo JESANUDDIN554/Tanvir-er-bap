@@ -29,6 +29,22 @@ class EndingQualityTests(unittest.TestCase):
         self.assertGreaterEqual(score, 0)
         self.assertLessEqual(score, 100)
 
+    def test_resolved_payoff_beats_open_clause_after_sentence(self):
+        resolved = [{"word": "We"}, {"word": "made"},
+                    {"word": "it"}, {"word": "home."}]
+        unresolved = [{"word": "We"}, {"word": "made"},
+                      {"word": "it."}, {"word": "because"}]
+        self.assertGreater(pipeline._ending_quality(resolved),
+                           pipeline._ending_quality(unresolved))
+
+    def test_resolved_ending_scores_higher_than_plain_completion(self):
+        resolved = [{"word": "We"}, {"word": "finally"},
+                    {"word": "finished."}]
+        plain = [{"word": "We"}, {"word": "finally"},
+                 {"word": "arrived."}]
+        self.assertGreater(pipeline._ending_quality(resolved),
+                           pipeline._ending_quality(plain))
+
 
 if __name__ == "__main__":
     unittest.main()

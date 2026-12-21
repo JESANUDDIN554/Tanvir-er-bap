@@ -1247,9 +1247,11 @@ def _bound_transcribed_words(words, audio_dur):
     bounded = []
     try:
         duration = max(0.0, float(audio_dur))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return []
     for item in words:
+        if not isinstance(item, dict):
+            continue
         token = str(item.get("word", "")).strip()
         if not token:
             continue
@@ -1264,7 +1266,7 @@ def _bound_transcribed_words(words, audio_dur):
             continue
         start = max(0.0, raw_start)
         end = min(duration, raw_end)
-        if start >= duration or end <= start:
+        if start >= duration or raw_end <= raw_start or end <= start:
             continue
         record = {"start": start, "end": end, "word": token}
         try:
@@ -1277,8 +1279,23 @@ def _bound_transcribed_words(words, audio_dur):
         except (TypeError, ValueError, OverflowError):
             pass
         bounded.append(record)
-    bounded.sort(key=lambda item: item["start"])
-    return bounded
+    # For identical starts, retain the longer interval first. Otherwise a
+    # short duplicate hypothesis can consume the timeline and trim a valid
+    # longer word to nothing. Python's stable sort preserves decoder order
+    # when both start and duration match.
+    bounded.sort(key=lambda item: (item["start"],
+                                   -(item["end"] - item["start"])))
+    # Whisper occasionally emits overlapping word intervals. Keep the
+    # earlier word and trim the next word to its end; discard intervals
+    # that become empty after trimming.
+    clean = []
+    for record in bounded:
+        if clean and record["start"] < clean[-1]["end"]:
+            record = dict(record)
+            record["start"] = clean[-1]["end"]
+        if record["end"] > record["start"]:
+            clean.append(record)
+    return clean
 
 
 def _collect_words(segments, audio_dur, progress_cb, pct):
@@ -2198,9 +2215,19 @@ def _moment_windows_duplicate(overlap_ratio, similarity,
     Short signatures still require temporal overlap to avoid suppressing
     unrelated clips that happen to share a few common words.
     """
+    # Jaccard similarity falls quickly when one window includes extra
+    # framing words. Use containment as well: if nearly all of the shorter
+    # signature appears in the longer one, these are the same moment.
+    # Jaccard = intersection / union, so recover the intersection before
+    # dividing by the shorter signature length.
+    union_size = max(0, content_size) + max(0, prior_content_size)
+    intersection = (similarity * union_size / (1.0 + similarity)
+                    if similarity > 0 else 0.0)
+    containment = intersection / max(
+        1, min(content_size, prior_content_size))
     substantial_repeat = (
         min(content_size, prior_content_size) >= 5
-        and similarity >= 0.92)
+        and (similarity >= 0.92 or containment >= 0.88))
     return (overlap_ratio > 0.30 or substantial_repeat
             or (similarity >= 0.78 and overlap_ratio > 0.08))
 
@@ -3331,6 +3358,19 @@ def _ending_quality(win_words):
     if any(str(w.get("word", "")).strip().endswith((".", "!", "?"))
            for w in tail[:-1]):
         score += 8
+    # A complete sentence inside the tail is not a resolved clip ending if
+    # more speech follows it. Treat that extra speech as a continuation and
+    # reward an explicit landing at the actual end of the window.
+    final_has_boundary = last.endswith((".", "!", "?"))
+    if not final_has_boundary and any(
+            str(w.get("word", "")).strip().endswith((".", "!", "?"))
+            for w in tail[:-1]):
+        score -= 12
+    # Resolution cues distinguish a payoff from mere grammatical completion.
+    # Keep this small so a deterministic lexical hint cannot dominate evidence.
+    if token in {"solved", "worked", "won", "finished", "complete",
+                 "safe", "alive", "together", "home", "finally"}:
+        score += 8
     return int(max(0, min(100, score)))
 
 
@@ -3395,13 +3435,16 @@ def _moment_rank_score(base_score, subscores):
             value = 50.0
         return max(0.0, min(100.0, value))
 
+    # The requested editorial qualities lead the transcript-derived
+    # component. Retention and a clean ending support them without
+    # overwhelming emotion, narrative, hook, or standalone context.
     quality = (
-        0.22 * bounded("hook")
-        + 0.18 * bounded("retention")
-        + 0.14 * bounded("emotion")
-        + 0.18 * bounded("story")
-        + 0.14 * bounded("context")
-        + 0.14 * bounded("ending")
+        0.24 * bounded("emotion")
+        + 0.22 * bounded("story")
+        + 0.20 * bounded("hook")
+        + 0.20 * bounded("context")
+        + 0.08 * bounded("retention")
+        + 0.06 * bounded("ending")
     )
     try:
         base = float(base_score)
@@ -3630,13 +3673,32 @@ def _opening_quality(win_words, horizon_s=5.0):
         "why", "how", "what", "watch", "wait", "look", "listen",
         "imagine", "guess", "secret", "truth", "never", "actually",
         "finally", "surprise", "revealed", "reason", "believe",
+        "ever", "could", "would", "who", "where", "when", "which",
+        "mistake", "impossible", "unbelievable", "wild", "crazy",
+        "insane", "shocking", "breaking", "suddenly", "turns",
+        "thought", "proof", "except", "until", "secretly",
     }
     curiosity = sum(t in curiosity_words for t in tokens)
     punctuation = sum(str(w.get("word", "")).count("?")
                       + str(w.get("word", "")).count("!")
                       for w in opening)
+    # ASR punctuation is inconsistent, so question syntax and direct
+    # address also count when the recognizer omits the question mark.
+    question_lead = bool(tokens and tokens[0] in {
+        "why", "how", "what", "who", "where", "when", "which",
+        "can", "could", "would", "did", "do", "does", "is", "are",
+        "was", "were", "have", "has", "will",
+    })
+    reaction = bool(tokens and tokens[0] in {
+        "wait", "stop", "look", "listen", "wow", "oh", "no", "here",
+        "this", "you",
+    })
     score = 35 + min(30, energy * 10) + min(15, emotion * 5)
     score += min(20, punctuation * 10) + min(20, curiosity * 5)
+    if question_lead:
+        score += 10
+    if reaction:
+        score += 8
     if tokens and tokens[0] in {"wait", "look", "listen", "watch",
                                 "imagine", "guess", "stop"}:
         score += 5
@@ -3689,6 +3751,10 @@ def _window_word_slice(words, starts, prefix_max_ends,
     The end boundary is exclusive, matching the detector's old filter.
     """
     from bisect import bisect_left, bisect_right
+    if any(starts[i] > starts[i + 1]
+           for i in range(len(starts) - 1)):
+        return [w for w in words
+                if w["end"] > window_start and w["start"] < window_end]
     left = bisect_right(prefix_max_ends, window_start)
     right = bisect_left(starts, window_end)
     return [w for w in words[left:right] if w["end"] > window_start]
@@ -3723,12 +3789,14 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
     # Build monotonic timestamp indexes once. Candidate windows overlap
     # heavily, so binary-searching their boundaries avoids an O(words)
     # scan for every candidate while preserving exact boundary semantics.
-    word_starts = [w["start"] for w in words]
-    word_prefix_max_ends = []
-    latest_end = float("-inf")
-    for word in words:
-        latest_end = max(latest_end, word["end"])
-        word_prefix_max_ends.append(latest_end)
+    word_starts, word_prefix_max_ends = _build_word_window_index(words)
+    window_cache = {}
+    def window_words(start, end):
+        key = (start, end)
+        if key not in window_cache:
+            window_cache[key] = _window_word_slice(
+                words, word_starts, word_prefix_max_ends, start, end)
+        return window_cache[key]
     # Candidate window lengths spanning the requested RANGE - the old
     # code used one fixed midpoint length, so every moment came out
     # the same size. Windows at min / mid / max lengths are scored
@@ -3755,8 +3823,7 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             candidates.append((max(0.0, dur - win_len), dur))
         prev_content = set()
         for ws, we in candidates:
-            win_words = _window_word_slice(
-                words, word_starts, word_prefix_max_ends, ws, we)
+            win_words = window_words(ws, we)
             if len(win_words) < 12:
                 prev_content = _content_words(win_words)
                 continue
@@ -4606,6 +4673,15 @@ def _score_hook_sentence(sent):
         score += 5
     elif n > 26:
         score -= 8
+    # A hook has to land quickly. Whisper timestamps are available on
+    # extracted sentences, so prefer lines that can be delivered in a
+    # short opening beat without rejecting a genuinely strong payoff.
+    try:
+        duration = float(sent.get("end", 0)) - float(sent.get("start", 0))
+    except (TypeError, ValueError):
+        duration = 0
+    if duration > 0:
+        score -= min(20, max(0, round((duration - 4.0) * 2)))
     return max(5, min(97, round(score)))
 
 
