@@ -1336,12 +1336,19 @@ function scoreBars(m) {
     + bar("Flow", m.flow_score ?? m.virality)
     + bar("Value", m.value_score ?? m.virality);
   const rs = m.score_reasons || {};
-  const sbar = (label, v, why) =>
-    `<div class="vrow" title="${escapeHtml(why || "")}"><span>${label}</span>
-    <div class="vbar"><div class="vfill ${v >= 80 ? "" : v >= 60 ? "mid" : "low"}" data-w="${v}" style="width:0%"></div></div>
-    <b>${v}</b></div>`;
-  return sbar("Hook", s.hook, rs.hook) + sbar("Keep", s.retention, rs.retention)
-    + sbar("Emot", s.emotion, rs.emotion) + sbar("Story", s.story, rs.story)
+  const sbar = (label, value, why) => {
+    const score = Math.max(0, Math.min(100, Number(value) || 0));
+    const level = score >= 80 ? "" : score >= 60 ? "mid" : "low";
+    return `<div class="vrow" title="${escapeHtml(why || "")}">
+      <span>${label}</span>
+      <div class="vbar" role="meter" aria-label="${label} quality"
+        aria-valuemin="0" aria-valuemax="100" aria-valuenow="${score}">
+        <div class="vfill ${level}" data-w="${score}" style="width:0%"></div>
+      </div>
+      <b>${score}</b></div>`;
+  };
+  return sbar("Hook", s.hook, rs.hook) + sbar("Retention", s.retention, rs.retention)
+    + sbar("Emotion", s.emotion, rs.emotion) + sbar("Story", s.story, rs.story)
     + (Number.isFinite(Number(s.context))
       ? sbar("Context", s.context, rs.context) : "")
     + (Number.isFinite(Number(s.ending))
