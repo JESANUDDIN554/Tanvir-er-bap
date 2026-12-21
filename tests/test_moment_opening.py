@@ -23,6 +23,19 @@ class OpeningQualityTests(unittest.TestCase):
         self.assertEqual(pipeline._opening_quality(early),
                          pipeline._opening_quality(late))
 
+    def test_curiosity_question_scores_above_neutral_intro(self):
+        neutral = [{"word": "Today", "start": 0.0},
+                   {"word": "we", "start": 0.3},
+                   {"word": "are", "start": 0.6},
+                   {"word": "here", "start": 0.9}]
+        curiosity = [{"word": "Wait!", "start": 0.0},
+                     {"word": "why", "start": 0.3},
+                     {"word": "did", "start": 0.6},
+                     {"word": "this", "start": 0.9},
+                     {"word": "happen?", "start": 1.2}]
+        self.assertGreater(pipeline._opening_quality(curiosity),
+                           pipeline._opening_quality(neutral))
+
     def test_empty_opening_is_zero(self):
         self.assertEqual(pipeline._opening_quality([]), 0)
 
