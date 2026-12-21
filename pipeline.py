@@ -2931,6 +2931,8 @@ def _subscores(win_words, prev_content, win_dur, category="general",
     # -- hook: the historical formula, plus a capped category-lexicon
     # contribution when a category is active.
     hook = 0.5 * energy + 0.3 * punct + 0.2 * caps
+    opening = _opening_quality(win_words)
+    hook = 0.75 * hook + 0.25 * opening
     if key != "general":
         hook += cat["lex_bias"]["hook"] * c["lex_score"] / 100.0
     hook = clamp(hook)
@@ -3346,6 +3348,32 @@ def _score_offline_window(win_words, prev_content, win_dur,
     if c["filler_dur"] > 1.0:
         parts.append(f"{c['filler_dur']:.1f}s fillers (penalty)")
     return virality, hook, flow, value, "; ".join(parts), _signal_chips(c)
+
+
+def _opening_quality(win_words, horizon_s=5.0):
+    """Score the first spoken seconds as a hook, not the whole clip."""
+    if not win_words:
+        return 0
+    start = float(win_words[0].get("start", 0.0))
+    opening = []
+    for word in win_words:
+        if len(opening) >= 12:
+            break
+        word_start = float(word.get("start", start))
+        if opening and word_start - start > horizon_s:
+            break
+        opening.append(word)
+    tokens = [_clean_word(w.get("word", "")) for w in opening]
+    energy = sum(t in OFFLINE_ENERGY_WORDS for t in tokens)
+    emotion = sum(t in EMOTION_WORDS for t in tokens)
+    punctuation = sum(str(w.get("word", "")).count("?")
+                      + str(w.get("word", "")).count("!")
+                      for w in opening)
+    score = 35 + min(30, energy * 10) + min(15, emotion * 5)
+    score += min(20, punctuation * 10)
+    if len(opening) <= 9:
+        score += 5
+    return int(max(0, min(100, score)))
 
 
 def _extract_title_hook(win_words):
