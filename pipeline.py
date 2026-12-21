@@ -2053,7 +2053,7 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
             m.get("combined_score", m["virality"]), sub)
         if category == "bodycam":
             m["_tboost"] = classify_incident_type(ww)["boost"]
-        prev_content = _content_words(ww)
+        prev_content = moment_content[id(m)]
     moments.sort(key=lambda m: m.get("_selection_score",
                                      m["virality"])
                  + m.get("_tboost", 0), reverse=True)
