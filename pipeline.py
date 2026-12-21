@@ -2023,7 +2023,8 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
         if progress_cb:
             progress_cb(93, "Checking the picture "
                             "(visual signals)")
-        _attach_visual_scores(moments, video_path, audio_profile)
+        _attach_visual_scores(moments, video_path, audio_profile,
+                              category=category)
 
     # merge: best first, drop moments overlapping a picked one by
     # >30% of the shorter clip (same rule as the offline detector).
@@ -2773,7 +2774,7 @@ def visual_profile(video_path, audio_profile=None):
         return None
 
 
-def visual_window_score(profile, start, end):
+def visual_window_score(profile, start, end, category="general"):
     """Return (score 0-100, component scores) for a candidate window."""
     import math
     if not profile:
@@ -2819,8 +2820,24 @@ def visual_window_score(profile, start, end):
         seg = black[lo:hi]
         if seg:
             comps["picture"] = 100.0 * (1.0 - sum(seg) / len(seg))
-    weights = {"motion": 0.32, "loudness": 0.23, "face": 0.23,
-               "cuts": 0.12, "picture": 0.10}
+    key, _info = category_info(category)
+    visual_weights = {
+        "general": {"motion": 0.32, "loudness": 0.23, "face": 0.23,
+                    "cuts": 0.12, "picture": 0.10},
+        "bodycam": {"motion": 0.36, "loudness": 0.24, "face": 0.16,
+                    "cuts": 0.16, "picture": 0.08},
+        "podcast": {"motion": 0.10, "loudness": 0.25, "face": 0.38,
+                    "cuts": 0.07, "picture": 0.20},
+        "interview": {"motion": 0.10, "loudness": 0.22, "face": 0.40,
+                      "cuts": 0.08, "picture": 0.20},
+        "gaming": {"motion": 0.40, "loudness": 0.20, "face": 0.05,
+                   "cuts": 0.25, "picture": 0.10},
+        "education": {"motion": 0.10, "loudness": 0.15, "face": 0.25,
+                      "cuts": 0.10, "picture": 0.40},
+        "news": {"motion": 0.15, "loudness": 0.20, "face": 0.30,
+                 "cuts": 0.15, "picture": 0.20},
+    }
+    weights = visual_weights.get(key, visual_weights["general"])
     avail = [k for k in weights if k in comps]
     if not avail:
         return None, {}
@@ -2830,7 +2847,8 @@ def visual_window_score(profile, start, end):
         score = min(score, 15.0)
     return int(round(score)), {k: int(round(v))
                                for k, v in comps.items()}
-def _attach_visual_scores(moments, video_path, audio_profile=None):
+def _attach_visual_scores(moments, video_path, audio_profile=None,
+                          category="general"):
     """Stage 1: attach visual_score / visual / combined_score to
     every candidate moment. Fail-silent: on any problem the
     moments are left exactly as they were (words-only ranking)."""
@@ -2841,8 +2859,8 @@ def _attach_visual_scores(moments, video_path, audio_profile=None):
         if not prof:
             return
         for m in moments:
-            vs, comps = visual_window_score(prof, m["start"],
-                                            m["end"])
+            vs, comps = visual_window_score(
+                prof, m["start"], m["end"], category=category)
             if vs is None:
                 continue
             m["visual_score"] = vs
@@ -3751,8 +3769,8 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
             prof = visual_profile(video_path, audio_profile)
             if prof:
                 for item in scored:
-                    vs, comps = visual_window_score(prof, item[1],
-                                                    item[2])
+                    vs, comps = visual_window_score(
+                        prof, item[1], item[2], category=category)
                     if vs is not None:
                         vis_map[(item[1], item[2])] = (
                             vs, comps, int(round(0.70 * item[0]
