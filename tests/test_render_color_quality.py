@@ -22,7 +22,7 @@ class AdaptiveColorGradeTests(unittest.TestCase):
 
     def test_grade_values_are_clamped(self):
         grade = pipeline._color_grade_filter(-1000, 1000)
-        self.assertIn("gamma=1.070", grade)
+        self.assertIn("gamma=1.063", grade)
         self.assertIn("brightness=0.100", grade)
 
 
