@@ -3590,14 +3590,25 @@ def detect_moments_offline(words, clip_min_s, clip_max_s, max_clips=8,
         + x[-2], reverse=True)
     picked = []
     for item in scored:
-        _, s, e, *_rest = item
-        overlap = False
-        for ps, pe in [(p[1], p[2]) for p in picked]:
+        _, s, e, win_words, *_rest = item
+        content = _content_words(win_words)
+        duplicate = False
+        for prior in picked:
+            ps, pe, prior_words = prior[1], prior[2], prior[3]
             inter = max(0.0, min(e, pe) - max(s, ps))
-            if inter > 0.3 * min(e - s, pe - ps):
-                overlap = True
+            overlap_ratio = inter / max(1e-9, min(e - s, pe - ps))
+            prior_content = _content_words(prior_words)
+            union = content | prior_content
+            similarity = (len(content & prior_content) / len(union)
+                          if union else 0.0)
+            # Reject either strongly overlapping cuts or near-identical
+            # transcript material even when different window lengths
+            # make the temporal overlap ratio look deceptively small.
+            if overlap_ratio > 0.30 or (
+                    similarity >= 0.78 and overlap_ratio > 0.08):
+                duplicate = True
                 break
-        if not overlap:
+        if not duplicate:
             picked.append(item)
         if len(picked) >= max_clips:
             break
