@@ -4658,6 +4658,35 @@ def plan_is_empty(plan):
             and not plan.get("stabilize"))
 
 
+def _color_grade_filter(luma=115, contrast=40):
+    """Return a restrained adaptive SDR grade from measured source stats.
+
+    Dark footage receives a small midtone lift; bright footage gets a
+    gentle gamma pull-down. Saturation is kept close to neutral so skin
+    tones and already vivid sources are not pushed into clipping.
+    """
+    try:
+        lum = float(luma)
+    except (TypeError, ValueError, OverflowError):
+        lum = 115.0
+    try:
+        contrast_value = float(contrast)
+    except (TypeError, ValueError, OverflowError):
+        contrast_value = 40.0
+    if not __import__("math").isfinite(lum):
+        lum = 115.0
+    if not __import__("math").isfinite(contrast_value):
+        contrast_value = 40.0
+    lum = max(0.0, min(255.0, lum))
+    contrast_value = max(0.0, min(100.0, contrast_value))
+    brightness = max(-0.03, min(0.10, (115.0 - lum) * 0.0009))
+    gamma = max(0.94, min(1.07, 1.0 + (115.0 - lum) * 0.00055))
+    contrast_gain = 1.12 if contrast_value < 18 else 1.07
+    saturation = max(1.02, min(1.08, 1.08 - max(0.0, lum - 115.0) * 0.00035))
+    return (f"eq=contrast={contrast_gain:.2f}:brightness={brightness:.3f}:"
+            f"gamma={gamma:.3f}:saturation={saturation:.3f}")
+
+
 def build_enhance_passes(src, out_path, plan, a, quality_tier="maximum",
                          transforms_path=None):
     """Build the ffmpeg pass list for a plan. Returns a list of
@@ -4689,12 +4718,9 @@ def build_enhance_passes(src, out_path, plan, a, quality_tier="maximum",
         th = int(round(H * f / 2.0)) * 2
         vf.append(f"scale={tw}:{th}:flags=lanczos")
     if plan.get("colour"):
-        luma = (a or {}).get("luma", 115)
-        contrast_v = (a or {}).get("contrast", 40)
-        bright = max(-0.03, min(0.10, (115.0 - luma) * 0.0009))
-        cont = 1.12 if contrast_v < 18 else 1.07
-        vf.append(f"eq=contrast={cont:.2f}:brightness={bright:.3f}:"
-                  "saturation=1.10")
+        vf.append(_color_grade_filter(
+            (a or {}).get("luma", 115),
+            (a or {}).get("contrast", 40)))
     sh = plan.get("sharpen")
     if sh == "light":
         vf.append("unsharp=5:5:0.45:5:5:0.0")
