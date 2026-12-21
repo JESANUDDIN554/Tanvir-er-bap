@@ -3173,15 +3173,31 @@ def _moment_rank_score(base_score, subscores):
     Ranking-only: the published virality score is never rewritten.
     Context is measured from the actual transcript window.
     """
+    def bounded(name):
+        try:
+            value = float(subscores.get(name, 50))
+        except (TypeError, ValueError):
+            value = 50.0
+        if not math.isfinite(value):
+            value = 50.0
+        return max(0.0, min(100.0, value))
+
     quality = (
-        0.22 * float(subscores.get("hook", 50))
-        + 0.18 * float(subscores.get("retention", 50))
-        + 0.14 * float(subscores.get("emotion", 50))
-        + 0.18 * float(subscores.get("story", 50))
-        + 0.14 * float(subscores.get("context", 50))
-        + 0.14 * float(subscores.get("ending", 50))
+        0.22 * bounded("hook")
+        + 0.18 * bounded("retention")
+        + 0.14 * bounded("emotion")
+        + 0.18 * bounded("story")
+        + 0.14 * bounded("context")
+        + 0.14 * bounded("ending")
     )
-    return int(round(0.72 * float(base_score) + 0.28 * quality))
+    try:
+        base = float(base_score)
+    except (TypeError, ValueError):
+        base = 50.0
+    if not math.isfinite(base):
+        base = 50.0
+    base = max(0.0, min(100.0, base))
+    return int(round(0.72 * base + 0.28 * quality))
 
 
 # ---------------------------------------------------------------------------
