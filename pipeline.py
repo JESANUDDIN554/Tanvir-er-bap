@@ -1208,7 +1208,15 @@ def _segment_word_dicts(seg):
                 start, end = float(word.start), float(word.end)
             except (AttributeError, TypeError, ValueError):
                 continue
-            out.append({"start": start, "end": end, "word": token})
+            record = {"start": start, "end": end, "word": token}
+            try:
+                probability = float(getattr(word, "probability", 1.0))
+                if math.isfinite(probability):
+                    record["probability"] = max(
+                        0.0, min(1.0, probability))
+            except (TypeError, ValueError, OverflowError):
+                pass
+            out.append(record)
         return out
 
     tokens = str(getattr(seg, "text", "")).strip().split()
@@ -1256,7 +1264,14 @@ def _bound_transcribed_words(words, audio_dur):
         end = min(duration, raw_end)
         if start >= duration or end <= start:
             continue
-        bounded.append({"start": start, "end": end, "word": token})
+        record = {"start": start, "end": end, "word": token}
+        try:
+            probability = float(item.get("probability", 1.0))
+            if math.isfinite(probability):
+                record["probability"] = max(0.0, min(1.0, probability))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        bounded.append(record)
     bounded.sort(key=lambda item: item["start"])
     return bounded
 
@@ -2188,6 +2203,18 @@ def _window_components(win_words, prev_content, win_dur, lexicon=None):
                if len(w["word"]) > 2 and w["word"].isupper())
     caps_score = min(100, caps * 20)
 
+    probabilities = []
+    for word in win_words:
+        try:
+            probability = float(word.get("probability"))
+            if math.isfinite(probability):
+                probabilities.append(max(0.0, min(1.0, probability)))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    # No confidence metadata (e.g. legacy transcripts) stays neutral.
+    confidence_score = (100.0 * sum(probabilities) / len(probabilities)
+                        if probabilities else 100.0)
+
     content = _content_words(win_words)
     if prev_content and content:
         union = content | prev_content
@@ -2213,6 +2240,7 @@ def _window_components(win_words, prev_content, win_dur, lexicon=None):
         "emo_hits": emo_hits, "emo_score": emo_score,
         "caps": caps, "caps_score": caps_score,
         "novelty_score": novelty_score,
+        "confidence_score": confidence_score,
         "silence": silence, "silence_pen": silence_pen,
         "filler_dur": filler_dur, "filler_pen": filler_pen,
     }
@@ -2994,10 +3022,14 @@ def _subscores(win_words, prev_content, win_dur, category="general",
     # -- retention: pace in the spoken sweet spot, fresh material,
     # open loops (questions), minus dead air / fillers.
     pace_fit = max(0.0, 100.0 - abs(density - 2.3) / 1.9 * 100.0)
+    confidence_penalty = (
+        max(0.0, 70.0 - c["confidence_score"]) * 0.20
+        if "confidence_score" in c else 0.0)
     retention = (0.30 * pace_fit + 0.25 * novelty
                  + 0.20 * c["density_score"] + 0.15 * punct
                  + 0.10 * energy
-                 - 0.6 * c["silence_pen"] - 0.4 * c["filler_pen"])
+                 - 0.6 * c["silence_pen"] - 0.4 * c["filler_pen"]
+                 - confidence_penalty)
     if key != "general":
         retention += cat["lex_bias"]["retention"] * c["lex_score"] / 100.0
     retention = clamp(retention)
@@ -3057,6 +3089,9 @@ def _subscores(win_words, prev_content, win_dur, category="general",
 
     ret_bits = [f"{density:.1f} words/sec pace",
                 f"{novelty:.0f}% fresh topic"]
+    if c.get("confidence_score", 100.0) < 70:
+        ret_bits.append(
+            f"low ASR confidence ({c['confidence_score']:.0f}%)")
     if c["silence"] > 1.5:
         ret_bits.append(f"{c['silence']:.1f}s of dead air hurts it")
     elif c["filler_dur"] > 1.0:
