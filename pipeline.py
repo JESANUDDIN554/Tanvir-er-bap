@@ -2015,9 +2015,13 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     # non-max suppression, so a strong narrative can beat a merely
     # keyword-dense window. Keep the model's virality untouched.
     prev_content = set()
+    moment_content = {}
     for m in sorted(moments, key=lambda x: x["start"]):
         ww = [w for w in words
               if w["end"] > m["start"] and w["start"] < m["end"]]
+        # Reuse this exact transcript slice during duplicate filtering;
+        # avoid a second full-word scan for every candidate moment.
+        moment_content[id(m)] = _content_words(ww)
         audio_level = _window_audio_level(
             audio_profile, m["start"], m["end"])
         sub = _subscores(ww, prev_content, m["end"] - m["start"],
@@ -2038,12 +2042,6 @@ def detect_moments_local(words, clip_min_s, clip_max_s,
     pick_limit = max_clips * 3 if vision_on else max_clips
     picked = []
     picked_content = []
-    moment_content = {
-        id(m): _content_words([
-            w for w in words
-            if w["end"] > m["start"] and w["start"] < m["end"]])
-        for m in moments
-    }
     for m in moments:
         s, e = m["start"], m["end"]
         content = moment_content[id(m)]
