@@ -6026,8 +6026,6 @@ class Api:
                                  f"{len(indices)}: {m['title']}")
                 job["stage"] = f"Rendering clip {n + 1}/{len(indices)}"
                 job["progress"] = int(n / max(len(indices), 1) * 100)
-                safe = "".join(c if c.isalnum() or c in " -_" else ""
-                               for c in m["title"])[:40].strip() or "clip"
                 tag = "_reels-safe" if opts.get("safe_zone") else ""
                 if opts.get("reels_layout") \
                         and _batch_ratio == "9:16":
@@ -6035,10 +6033,11 @@ class Api:
                 # Named by MOMENT index + ASPECT (stable across
                 # batches): re-rendering the same moment for another
                 # platform must never overwrite the first file.
-                _atag = "_" + str(opts.get("ratio", "9:16")).replace(
-                    ":", "x")
-                out = os.path.join(outdir,
-                                   f"{i + 1:02d}_{safe}{tag}{_atag}.mp4")
+                # clip_output_path sanitizes the title for Windows
+                # and shrinks it under MAX_PATH for deep folders.
+                out = _pipeline.clip_output_path(
+                    outdir, i, m["title"], tag=tag,
+                    ratio=opts.get("ratio", "9:16"))
                 self._call_render_clip(job_id, job, m, out, opts)
                 # Speed pass: record which encoder actually produced
                 # this clip (GPU/CPU) so the job is honest about it.

@@ -274,10 +274,20 @@ def _probe_nvenc():
         if "h264_nvenc" not in (r.stdout or ""):
             reason = "this ffmpeg has no h264_nvenc encoder"
         else:
+            # Probe with the SAME NVENC options production encodes
+            # use (AQ/lookahead/B-frames): a bare preset probe passed
+            # on GPUs/drivers that reject e.g. temporal AQ, and the
+            # real encode then died at startup - on Windows the
+            # frame-pipe write to the dead ffmpeg surfaced as a bare
+            # "[Errno 22] Invalid argument" render failure.
             t = subprocess.run(
                 ["ffmpeg", "-v", "error", "-f", "lavfi",
-                 "-i", "color=black:s=256x256", "-frames:v", "1",
-                 "-c:v", "h264_nvenc", "-preset", "p7", "-f", "null", "-"],
+                 "-i", "color=black:s=320x240:r=30", "-frames:v", "5",
+                 "-c:v", "h264_nvenc", "-preset", "p7", "-rc", "vbr",
+                 "-cq", "18", "-b:v", "0", "-rc-lookahead", "32",
+                 "-spatial_aq", "1", "-temporal_aq", "1",
+                 "-aq-strength", "8", "-bf", "3", "-g", "240",
+                 "-pix_fmt", "yuv420p", "-f", "null", "-"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 text=True, timeout=30)
             if t.returncode == 0:
@@ -7452,9 +7462,7 @@ def _render_tracked(video_path, start, end, keep_segs, removed, ass_path,
                        if crop.shape[1] < W or crop.shape[0] < H
                        else cv2.INTER_AREA)
             small = cv2.resize(crop, (W, H), interpolation=_interp)
-            try:
-                proc.stdin.write(small.tobytes())
-            except BrokenPipeError:
+            if not _pipe_write(proc.stdin, small.tobytes()):
                 failed = True
                 break
             written += 1
@@ -7465,7 +7473,7 @@ def _render_tracked(video_path, start, end, keep_segs, removed, ass_path,
         cap.release()
         try:
             proc.stdin.close()
-        except BrokenPipeError:
+        except OSError:
             pass
         err = proc.stderr.read().decode("utf-8", "ignore")
         proc.wait()
@@ -8807,6 +8815,56 @@ def _part_sibling(path):
     always a complete, verified encode."""
     root, ext = os.path.splitext(path)
     return root + ".part" + ext
+
+
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL",
+                 *(f"COM{i}" for i in range(1, 10)),
+                 *(f"LPT{i}" for i in range(1, 10))}
+
+
+def safe_clip_stem(title, max_len=40):
+    """Windows-safe filename stem from a moment/video title.
+
+    Strips every character Windows forbids in filenames
+    (<>:"/\\|?* and control chars), collapses whitespace, drops
+    trailing dots/spaces (also illegal on Windows), guards reserved
+    device names, and caps the length. Never empty."""
+    s = "".join(c if (c.isalnum() or c in " -_") else " "
+                for c in str(title or ""))
+    s = " ".join(s.split()).strip(" .-_")[:max_len].strip(" .-_")
+    if not s:
+        return "clip"
+    if s.upper() in _WIN_RESERVED:
+        s = s + "_clip"
+    return s
+
+
+def clip_output_path(outdir, index, title, tag="", ratio="9:16"):
+    """<outdir>/NN_<safe title><tag>_<ratio>.mp4 with a long-path
+    guard: the title stem shrinks so the full path stays under the
+    classic Windows MAX_PATH (260) with room for the .part sibling
+    and sidecars, however deep the install/work folder is."""
+    atag = "_" + str(ratio or "9:16").replace(":", "x")
+    stem = safe_clip_stem(title)
+    while stem:
+        name = f"{index + 1:02d}_{stem}{tag}{atag}.mp4"
+        if len(os.path.join(outdir, name)) <= 240:
+            return os.path.join(outdir, name)
+        stem = stem[:-4].strip(" .-_")
+    return os.path.join(outdir, f"{index + 1:02d}_clip{tag}{atag}.mp4")
+
+
+def _pipe_write(stream, data):
+    """Write one frame to ffmpeg's stdin. False when the pipe is
+    dead. On Windows a write to an exited ffmpeg raises
+    OSError [Errno 22] Invalid argument, not BrokenPipeError -
+    catching only BrokenPipeError let that bare Errno 22 escape as
+    the whole render error and skipped the CPU fallback."""
+    try:
+        stream.write(data)
+        return True
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------------------
